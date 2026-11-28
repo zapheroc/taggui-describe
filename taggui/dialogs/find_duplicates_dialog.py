@@ -2716,16 +2716,17 @@ class _GroupCards:
         self.group_move_button = QPushButton('Move')
         self.group_move_button.setFont(normal_font)
         self.group_move_button.clicked.connect(self._on_group_move)
-        # The buttons (and "Select all" in Near Duplicates mode) sit right
-        # after the ignore checkbox, left aligned: a stretch after them
-        # would push them to the far right of wide windows, out of easy
-        # reach.
+        # "Select all" (Near Duplicates mode) sits right after the ignore
+        # checkbox, left aligned. The delete/move buttons are destructive,
+        # so a stretch keeps them at the far right of the header, away
+        # from the keep controls the user works with most — an accidental
+        # click is less likely there.
         header.addWidget(self.ignore_check_box)
         if self.open_button is not None:
             header.addWidget(self.open_button)
+        header.addStretch()
         header.addWidget(self.group_delete_button)
         header.addWidget(self.group_move_button)
-        header.addStretch()
         box_layout.addLayout(header)
 
         self.cards_scroll = QScrollArea()
