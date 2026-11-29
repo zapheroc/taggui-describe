@@ -37,6 +37,12 @@ UNDO_STACK_SIZE = 32
 # chance to finish. The wait is capped so that quitting is never blocked for
 # a long time: all of the work is read-only, so abandoning it is safe.
 SHUTDOWN_TIMEOUT_MS = 2000
+# How many images one `DirectoryLoadChunkTask` loads. The metadata load is
+# split into chunks (rather than one task per image) so that a 40,000-image
+# directory schedules ~160 tasks instead of 40,000, and the GUI can merge
+# each chunk's results in place and update the list row by row as the chunks
+# complete.
+DIRECTORY_LOAD_CHUNK_SIZE = 250
 
 
 def get_file_paths(directory_path: Path) -> set[Path]:
@@ -125,79 +131,159 @@ class Location(str, Enum):
     DESCRIPTIONS = 'Descriptions'
 
 
-class DirectoryLoadWorker(QObject):
+class DirectoryScanTask(QObject, QRunnable):
     """
-    Collect the images of one directory load and notify the model when the
-    load is complete.
+    Walk a directory tree on a worker thread and collect the image file
+    paths (see `ImageListModel.load_directory`), so the walk never blocks
+    the GUI thread. The paths are returned sorted, so the model's rows are
+    in sorted-by-path order from the moment the placeholders are inserted
+    (a directory load never has to sort the list at the end).
 
-    `directory_loaded` is emitted from a worker thread and delivered to the
-    connected slot on the GUI thread (queued connection).
-    """
-    # (generation, loaded images)
-    directory_loaded = Signal(int, list)
-
-    def __init__(self, generation: int, parent: QObject = None):
-        super().__init__(parent)
-        self.generation = generation
-        self._lock = threading.Lock()
-        self._pending_task_count = 0
-        self._collected_images: list[Image] = []
-
-    def task_started(self):
-        with self._lock:
-            self._pending_task_count += 1
-
-    def task_finished(self, image: Image | None):
-        with self._lock:
-            if image is not None:
-                self._collected_images.append(image)
-            self._pending_task_count -= 1
-            is_last_task = self._pending_task_count == 0
-        if is_last_task:
-            self.directory_loaded.emit(self.generation,
-                                       self._collected_images)
-
-
-class DirectoryLoadTask(QRunnable):
-    """
-    Load the metadata (dimensions, tags, description) of one image on a
-    worker thread.
+    A failed walk (the directory was removed or is unreadable) reports an
+    empty list rather than failing the load.
 
     The task is added to a `registry` set and removed from it when it is
     done. The set keeps a strong reference to the task so that it is not
     garbage collected while the thread pool still references it.
     """
 
-    def __init__(self, image_path: Path, storage: ImageStorage,
-                 worker: DirectoryLoadWorker, registry: set):
-        super().__init__()
+    # (generation, sorted image paths)
+    scan_complete = Signal(int, list)
+
+    def __init__(self, directory_path: Path, image_suffixes: list,
+                 generation: int, registry: set):
+        QObject.__init__(self)
+        QRunnable.__init__(self)
         # The thread pool must not delete the C++ object while Python may
         # still reference it.
         self.setAutoDelete(False)
-        self.image_path = image_path
+        self.directory_path = directory_path
+        self.image_suffixes = image_suffixes
+        self.generation = generation
+        self.registry = registry
+        registry.add(self)
+
+    @Slot()
+    def run(self):
+        image_paths: list[Path] = []
+        try:
+            file_paths = get_file_paths(self.directory_path)
+            image_paths = sorted(path for path in file_paths
+                                 if path.suffix.lower()
+                                 in self.image_suffixes)
+        except Exception as exception:
+            # The directory may have been removed or become unreadable:
+            # report no images so the load simply ends with an empty list.
+            print(f'Failed to scan {self.directory_path}: {exception}',
+                  file=sys.stderr)
+        self._notify(image_paths)
+        self.registry.discard(self)
+
+    def _notify(self, image_paths: list[Path]):
+        try:
+            self.scan_complete.emit(self.generation, image_paths)
+        except RuntimeError:
+            # The receiver (and therefore the image list model) has been
+            # destroyed, so there is no one to notify.
+            pass
+
+
+class DirectoryLoadWorker(QObject):
+    """
+    Count the chunks of one directory load and notify the model when the
+    load is complete.
+
+    The chunks' images are merged into the model's placeholder rows by the
+    model itself (on the GUI thread), so this worker only needs to know
+    when the last chunk has finished: it then emits `directory_loaded`
+    (from a worker thread, delivered to the connected slot on the GUI
+    thread via a queued connection) with the paths whose images failed to
+    load.
+    """
+    # (generation, failed paths)
+    directory_loaded = Signal(int, list)
+
+    def __init__(self, generation: int, parent: QObject = None):
+        super().__init__(parent)
+        self.generation = generation
+        self._lock = threading.Lock()
+        self._pending_chunk_count = 0
+        self._failed_paths: list[Path] = []
+
+    def chunk_started(self):
+        with self._lock:
+            self._pending_chunk_count += 1
+
+    def chunk_finished(self, failed_paths: list[Path]):
+        with self._lock:
+            self._failed_paths.extend(failed_paths)
+            self._pending_chunk_count -= 1
+            is_last_chunk = self._pending_chunk_count == 0
+        if is_last_chunk:
+            self.directory_loaded.emit(self.generation, self._failed_paths)
+
+
+class DirectoryLoadChunkTask(QObject, QRunnable):
+    """
+    Load the metadata (dimensions, tags, description) of one chunk of
+    images on a worker thread.
+
+    Each path yields a full `Image`, or is reported in `failed_paths` when
+    it could not be loaded (the file is gone or unreadable). The model
+    merges the chunk's images into the placeholder rows in place (it never
+    swaps the `Image` objects, so the rows stay stable).
+
+    The task is added to a `registry` set and removed from it when it is
+    done. The set keeps a strong reference to the task so that it is not
+    garbage collected while the thread pool still references it.
+    """
+
+    # (generation, loaded images, failed paths)
+    chunk_loaded = Signal(int, list, list)
+
+    def __init__(self, generation: int, image_paths: list[Path],
+                 storage: ImageStorage, worker: DirectoryLoadWorker,
+                 registry: set):
+        QObject.__init__(self)
+        QRunnable.__init__(self)
+        # The thread pool must not delete the C++ object while Python may
+        # still reference it.
+        self.setAutoDelete(False)
+        self.generation = generation
+        self.image_paths = image_paths
         self.storage = storage
         self.worker = worker
         self.registry = registry
         registry.add(self)
-        worker.task_started()
+        worker.chunk_started()
 
+    @Slot()
     def run(self):
-        image = None
-        try:
-            dimensions = get_image_dimensions(self.image_path)
-            tags, description, content_hash = (
-                self.storage.load_image(self.image_path))
-            image = Image(self.image_path, dimensions, tags, description,
-                          content_hash=content_hash)
-        except Exception as exception:
-            print(f'Failed to load {self.image_path}: {exception}',
-                  file=sys.stderr)
-        self._notify_worker(image)
+        images: list[Image] = []
+        failed_paths: list[Path] = []
+        for image_path in self.image_paths:
+            try:
+                dimensions = get_image_dimensions(image_path)
+                tags, description, content_hash = (
+                    self.storage.load_image(image_path))
+                images.append(Image(image_path, dimensions, tags,
+                                    description, content_hash=content_hash))
+            except Exception as exception:
+                print(f'Failed to load {image_path}: {exception}',
+                      file=sys.stderr)
+                failed_paths.append(image_path)
+        self._notify(images, failed_paths)
         self.registry.discard(self)
 
-    def _notify_worker(self, image: Image | None):
+    def _notify(self, images: list[Image], failed_paths: list[Path]):
         try:
-            self.worker.task_finished(image)
+            self.chunk_loaded.emit(self.generation, images, failed_paths)
+        except RuntimeError:
+            # The receiver (and therefore the image list model) has been
+            # destroyed, so there is no one to notify.
+            pass
+        try:
+            self.worker.chunk_finished(failed_paths)
         except RuntimeError:
             # The worker (and therefore the image list model) has been
             # destroyed, so there is no one to notify.
@@ -424,6 +510,18 @@ class ImageListModel(QAbstractListModel):
     # Emitted on the GUI thread when a directory has finished loading and the
     # images are available.
     directory_loaded = Signal()
+    # Emitted on the GUI thread when a directory load starts, after the list
+    # has been reset to empty (the file paths are still being scanned, so no
+    # rows exist yet).
+    directory_load_started = Signal()
+    # Emitted on the GUI thread when a directory load starts (True) and ends
+    # (False). `directory_loaded` is emitted right after the False emission,
+    # so the final state (all metadata loaded, the last thumbnail pass
+    # started) is in place by the time the UI is re-enabled.
+    directory_load_in_progress_changed = Signal(bool)
+    # Emitted on the GUI thread as the metadata load progresses:
+    # (images loaded so far, total number of images in the directory).
+    directory_load_progress = Signal(int, int)
 
     def __init__(self, image_list_image_width: int, tag_separator: str):
         super().__init__()
@@ -434,6 +532,17 @@ class ImageListModel(QAbstractListModel):
         # images), based on the storage backend setting.
         self.storage = get_image_storage()
         self.images: list[Image] = []
+        # The row of each loaded image (path -> row), so that a load chunk's
+        # result can be merged into its placeholder row in place without
+        # searching. Rebuilt when the placeholder rows are inserted and again
+        # when the rows whose images failed to load are removed at the end
+        # of the load (during the load the rows are stable).
+        self._path_to_row: dict[Path, int] = {}
+        # The directory load in progress: how many images the scan found and
+        # how many of them have been loaded so far (used to emit
+        # `directory_load_progress`).
+        self.directory_load_total = 0
+        self.directory_load_processed = 0
         # Content hash -> the rows of the loaded images sharing it, for groups
         # of two or more images only. Both storage modes detect duplicates this
         # way (by content). In database mode the storage record is keyed by the
@@ -619,14 +728,20 @@ class ImageListModel(QAbstractListModel):
         """
         Load the images in a directory.
 
-        The load happens on background threads so that the GUI thread stays
-        responsive. When the load is complete, `directory_loaded` is emitted
-        on the GUI thread.
+        The walk and the metadata load happen on background threads so that
+        the GUI thread stays responsive. The file paths are scanned on a
+        worker thread first, and once they are known the list is filled with
+        one placeholder row per image (the file name only, no thumbnail,
+        tags or description). The remaining metadata is then loaded in
+        chunks on worker threads and merged into the placeholder rows in
+        place, updating the list row by row as the chunks complete. When the
+        load is complete, `directory_loaded` is emitted on the GUI thread.
         """
         # The view now shows an empty list until the load is complete.
         self.beginResetModel()
         self.images.clear()
         self._duplicate_index = {}
+        self._path_to_row = {}
         self.undo_stack.clear()
         self.redo_stack.clear()
         self._last_undo_push = None
@@ -636,54 +751,207 @@ class ImageListModel(QAbstractListModel):
         self.thumbnail_generation += 1
         self.directory_load_generation += 1
         generation = self.directory_load_generation
+        # Discard the queued tasks of a superseded load (its in-flight tasks
+        # finish and are discarded by the generation checks).
+        self.directory_load_thread_pool.clear()
         # This load supersedes any previous one (whose result will be
-        # discarded by the generation check): refreshes may start again as
-        # soon as it begins, once this load has finished (or, if there are
-        # no images to load, immediately).
-        self.directory_load_worker = None
-        file_paths = get_file_paths(directory_path)
-        image_suffixes = get_image_suffixes()
-        image_paths = {path for path in file_paths
-                       if path.suffix.lower() in image_suffixes}
-        if not image_paths:
-            # There are no images to load.
-            self.directory_loaded.emit()
-            return
+        # discarded by the generation check): the worker is set as soon as
+        # the load starts, so refreshes (and edits) are blocked while the
+        # walk and the metadata load are in flight.
         worker = DirectoryLoadWorker(generation, self)
         self.directory_load_worker = worker
         worker.directory_loaded.connect(self.on_directory_loaded)
+        self.directory_load_in_progress_changed.emit(True)
+        self.directory_load_started.emit()
+        scan_task = DirectoryScanTask(
+            directory_path, get_image_suffixes(), generation,
+            self._running_tasks)
+        scan_task.scan_complete.connect(self.on_directory_scan_finished)
+        self.directory_load_thread_pool.start(scan_task)
+
+    @Slot(int, list)
+    def on_directory_scan_finished(self, generation: int,
+                                   image_paths: list[Path]):
+        """
+        The directory walk is done (see `DirectoryScanTask`). Runs on the
+        GUI thread: insert one placeholder row per image, then start the
+        tasks that load the remaining metadata in chunks.
+        """
+        # The load has been superseded by a newer load.
+        if generation != self.directory_load_generation:
+            return
+        total = len(image_paths)
+        if total == 0:
+            # There are no images to load: the load is over.
+            self.directory_load_worker = None
+            self.directory_load_in_progress_changed.emit(False)
+            self.directory_loaded.emit()
+            return
+        self.directory_load_total = total
+        self.directory_load_processed = 0
+        # One placeholder row per image, in the scan's sorted order: from
+        # now on the rows are stable for the rest of the load (a directory
+        # load never has to sort or reorder the list).
+        self.beginInsertRows(QModelIndex(), 0, total - 1)
+        self.images = [Image(path, None, [], '') for path in image_paths]
+        self.endInsertRows()
+        self._path_to_row = {image.path: row
+                             for row, image in enumerate(self.images)}
+        self.directory_load_progress.emit(0, total)
+        worker = self.directory_load_worker
         # Create all tasks (which increments the worker's pending-task count)
         # before starting any of them. If tasks were started as they were
         # created, a fast task could finish and trigger the "last task" check
         # before the remaining tasks were even counted, causing
         # `directory_loaded` to be emitted (partially) more than once.
         tasks = []
-        for image_path in image_paths:
-            tasks.append(DirectoryLoadTask(image_path, self.storage, worker,
-                                           self._running_tasks))
+        for start in range(0, total, DIRECTORY_LOAD_CHUNK_SIZE):
+            task = DirectoryLoadChunkTask(
+                generation,
+                image_paths[start:start + DIRECTORY_LOAD_CHUNK_SIZE],
+                self.storage, worker, self._running_tasks)
+            task.chunk_loaded.connect(self.on_directory_chunk_loaded)
+            tasks.append(task)
         for task in tasks:
             self.directory_load_thread_pool.start(task)
 
-    @Slot(int, list)
-    def on_directory_loaded(self, generation: int,
-                            images: list[Image]):
-        """Complete a directory load. Runs on the GUI thread."""
+    @Slot(int, list, list)
+    def on_directory_chunk_loaded(self, generation: int, images: list[Image],
+                                  failed_paths: list[Path]):
+        """
+        Merge one chunk's loaded images into the placeholder rows. Runs on
+        the GUI thread.
+
+        The placeholder `Image` objects are updated in place (never replaced),
+        so the rows stay stable and in-flight thumbnail tasks keep pointing
+        at the right images.
+        """
         # The load has been superseded by a newer load.
         if generation != self.directory_load_generation:
             return
-        # The load is over: a directory refresh is allowed to start again
-        # (it is blocked while `directory_load_worker` is set).
-        self.directory_load_worker = None
-        images.sort(key=lambda image_: image_.path)
-        self.beginResetModel()
-        self.images = images
+        changed_rows = []
+        for image in images:
+            row = self._path_to_row.get(image.path)
+            if row is None:
+                continue
+            placeholder = self.images[row]
+            if (placeholder.dimensions != image.dimensions
+                    or placeholder.tags != image.tags
+                    or placeholder.description != image.description
+                    or placeholder.content_hash != image.content_hash):
+                placeholder.dimensions = image.dimensions
+                placeholder.tags = image.tags
+                placeholder.description = image.description
+                placeholder.content_hash = image.content_hash
+                changed_rows.append(row)
+            # Record the duplicate group the image now belongs to. The index
+            # is provisional while the load is in flight (chunks finish in
+            # arbitrary order): it is rebuilt at the end of the load, which
+            # fixes the group positions to the final row order and the size
+            # of the members that were not re-stamped while the group grew.
+            # (Re-stamping every member on each addition would be quadratic
+            # in the group size, so mid-load a badge shows the group size at
+            # the time it was last updated.) Each path is loaded exactly
+            # once, so a row is appended to its group at most once.
+            if image.content_hash:
+                rows = self._duplicate_index.setdefault(image.content_hash,
+                                                        [])
+                rows.append(row)
+                if len(rows) == 2:
+                    # The group just became a duplicate group: make the
+                    # duplicate indicator (tooltip, `n/k` badge) visible on
+                    # the two members.
+                    for position, member_row in enumerate(rows, start=1):
+                        member = self.images[member_row]
+                        member.duplicate_count = len(rows)
+                        member.duplicate_position = position
+                        changed_rows.append(member_row)
+                elif len(rows) > 2:
+                    # A later member of a group that is still growing: stamp
+                    # only the new member (the other members are corrected
+                    # when the load completes).
+                    placeholder.duplicate_count = len(rows)
+                    placeholder.duplicate_position = len(rows)
+                    changed_rows.append(row)
+        # One combined `dataChanged` over the changed rows (the rows are
+        # stable during the load, and a range that spans a few extra
+        # unchanged rows is cheaper than one signal per row).
+        if changed_rows:
+            changed_rows.sort()
+            self.dataChanged.emit(self.index(changed_rows[0]),
+                                  self.index(changed_rows[-1]))
+        # Now that the chunk's images have their content hashes, start
+        # generating the thumbnails the chunk made possible.
+        chunk_rows = [self._path_to_row[image.path] for image in images
+                      if image.path in self._path_to_row]
+        self.start_thumbnail_generation_for_rows(chunk_rows)
+        self.directory_load_processed += len(images) + len(failed_paths)
+        self.directory_load_progress.emit(self.directory_load_processed,
+                                          self.directory_load_total)
+
+    @Slot(int, list)
+    def on_directory_loaded(self, generation: int,
+                            failed_paths: list[Path]):
+        """
+        Complete a directory load: remove the rows whose images failed to
+        load and finalize the duplicate groups. Runs on the GUI thread,
+        after every chunk of the load has been merged (the worker emits
+        `directory_loaded` only after the last chunk's `chunk_finished`
+        call, and each chunk posts its `chunk_loaded` signal before
+        calling it, so all the merges have been delivered by then).
+        """
+        # The load has been superseded by a newer load.
+        if generation != self.directory_load_generation:
+            return
+        if failed_paths:
+            # Remove the rows whose images failed to load (the file was
+            # removed or is unreadable), from the bottom up so that a
+            # removal does not shift the rows that are still to be removed.
+            failed_rows = sorted((self._path_to_row[path]
+                                  for path in failed_paths
+                                  if path in self._path_to_row),
+                                 reverse=True)
+            for row in failed_rows:
+                self.beginRemoveRows(QModelIndex(), row, row)
+                del self.images[row]
+                self.endRemoveRows()
+        # The removals shifted the rows: discard the in-flight thumbnail
+        # tasks (their row numbers are stale), then rebuild the path -> row
+        # map around the surviving rows.
+        self.thumbnail_generation += 1
+        self._path_to_row = {image.path: row
+                             for row, image in enumerate(self.images)}
+        # The duplicate groups are now complete: rebuild the index (which
+        # resets the flags of the images that turned out to be unique and
+        # fixes the group positions to the final row order) and update the
+        # rows whose flags changed while the load was in flight.
+        old_flags = [(image.duplicate_count, image.duplicate_position)
+                     for image in self.images]
         self._build_duplicate_index()
-        self.endResetModel()
+        changed_rows = [row for row, image in enumerate(self.images)
+                        if (image.duplicate_count != old_flags[row][0]
+                            or image.duplicate_position
+                            != old_flags[row][1])]
+        # One combined `dataChanged` over the changed rows (a range that
+        # spans a few extra unchanged rows is cheaper than one signal per
+        # row).
+        if changed_rows:
+            self.dataChanged.emit(self.index(changed_rows[0]),
+                                  self.index(changed_rows[-1]))
         # Persist the derived data the load computed (for example the
         # SQLite storage's buffered hash-cache rows). Safe here: this runs
         # on the GUI thread after every worker task of this load has
         # finished, and the backends implement it best-effort.
         self.storage.flush_hash_cache()
+        # The load is over: a directory refresh is allowed to start again
+        # (it is blocked while `directory_load_worker` is set), and the
+        # editing affordances are re-enabled. The `dataChanged` emissions
+        # above must happen before the flag is cleared, so they take the
+        # load-in-progress path in the tag counter's `dataChanged` handler
+        # (the single full recount happens in the `directory_loaded`
+        # receiver).
+        self.directory_load_worker = None
+        self.directory_load_in_progress_changed.emit(False)
         self.directory_loaded.emit()
         self.start_thumbnail_generation()
 
@@ -1046,6 +1314,11 @@ class ImageListModel(QAbstractListModel):
     @Slot(Image)
     def write_image_tags_to_disk(self, image: Image,
                                  deltas: list | None = None):
+        # A directory load is in progress (the rows are still being
+        # populated), so the edit is discarded: the editing affordances are
+        # disabled while a load runs, and this is the backstop.
+        if self.directory_load_worker is not None:
+            return
         # `deltas` (see `_sync_duplicate_images`): when given, the
         # (old_tags, new_tags) pairs of the duplicate copies the save
         # refreshes are appended to it, so the caller can hand them to the
@@ -1083,6 +1356,11 @@ class ImageListModel(QAbstractListModel):
         dialog per image. Return True when the save was scheduled (or
         there was nothing to save).
         """
+        # A directory load is in progress, so the save is discarded (see
+        # `write_image_tags_to_disk`); True so the caller treats it as a
+        # no-op.
+        if self.directory_load_worker is not None:
+            return True
         if not images:
             return True
         self._schedule_batch_save(images)
@@ -1325,6 +1603,10 @@ class ImageListModel(QAbstractListModel):
         return len(images)
 
     def restore_history_tags_and_description(self, is_undo: bool):
+        # A directory load is in progress, so the restore is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         if is_undo:
             source_stack = self.undo_stack
             destination_stack = self.redo_stack
@@ -1463,6 +1745,10 @@ class ImageListModel(QAbstractListModel):
         Find and replace arbitrary text in captions, within and across tag
         boundaries, or in descriptions.
         """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         if not find_text:
             return
         self.add_to_undo_stack(action_name='Find and Replace',
@@ -1499,6 +1785,10 @@ class ImageListModel(QAbstractListModel):
 
     def sort_tags_alphabetically(self, do_not_reorder_first_tag: bool):
         """Sort the tags for each image in alphabetical order."""
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         self.add_to_undo_stack(action_name='Sort Tags',
                                should_ask_for_confirmation=True)
         changed_image_indices = []
@@ -1528,6 +1818,10 @@ class ImageListModel(QAbstractListModel):
         Sort the tags for each image by the total number of times a tag appears
         across all images.
         """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         self.add_to_undo_stack(action_name='Sort Tags',
                                should_ask_for_confirmation=True)
         changed_image_indices = []
@@ -1555,6 +1849,10 @@ class ImageListModel(QAbstractListModel):
 
     def reverse_tags_order(self, do_not_reorder_first_tag: bool):
         """Reverse the order of the tags for each image."""
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         self.add_to_undo_stack(action_name='Reverse Order of Tags',
                                should_ask_for_confirmation=True)
         changed_image_indices = []
@@ -1576,6 +1874,10 @@ class ImageListModel(QAbstractListModel):
 
     def shuffle_tags(self, do_not_reorder_first_tag: bool):
         """Shuffle the tags for each image randomly."""
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         self.add_to_undo_stack(action_name='Shuffle Tags',
                                should_ask_for_confirmation=True)
         changed_image_indices = []
@@ -1601,6 +1903,10 @@ class ImageListModel(QAbstractListModel):
         """
         Move one or more tags to the front of the tags list for each image.
         """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         self.add_to_undo_stack(action_name='Move Tags to Front',
                                should_ask_for_confirmation=True)
         changed_image_indices = []
@@ -1630,6 +1936,11 @@ class ImageListModel(QAbstractListModel):
         Remove duplicate tags for each image. Return the number of removed
         tags.
         """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`); 0 so the caller reports nothing
+        # found.
+        if self.directory_load_worker is not None:
+            return 0
         self.add_to_undo_stack(action_name='Remove Duplicate Tags',
                                should_ask_for_confirmation=True)
         changed_image_indices = []
@@ -1657,6 +1968,11 @@ class ImageListModel(QAbstractListModel):
         Remove empty tags (tags that are empty strings or only contain
         whitespace) for each image. Return the number of removed tags.
         """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`); 0 so the caller reports nothing
+        # found.
+        if self.directory_load_worker is not None:
+            return 0
         self.add_to_undo_stack(action_name='Remove Empty Tags',
                                should_ask_for_confirmation=True)
         changed_image_indices = []
@@ -1679,6 +1995,10 @@ class ImageListModel(QAbstractListModel):
         return removed_tag_count
 
     def update_image_tags(self, image_index: QModelIndex, tags: list[str]):
+        # A directory load is in progress, so the edit is discarded (see
+        # `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         image: Image = self.data(image_index, Qt.ItemDataRole.UserRole)
         if image.tags == tags:
             return
@@ -1708,6 +2028,10 @@ class ImageListModel(QAbstractListModel):
             self.dataChanged.emit(self.index(rows[0]), self.index(rows[1]))
 
     def update_image_description(self, image_index: QModelIndex, description: str):
+        # A directory load is in progress, so the edit is discarded (see
+        # `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         image: Image = self.data(image_index, Qt.ItemDataRole.UserRole)
         if image.description == description:
             return
@@ -1741,6 +2065,10 @@ class ImageListModel(QAbstractListModel):
                            action_name: str):
         """Add each image's own list of tags to it, as one undo step. Tags
         an image already has are skipped."""
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         valid_rows = range(len(self.images))
         tags_by_index = [(index, tags) for index, tags in tags_by_index
                          if tags and index is not None and index.isValid()
@@ -1789,6 +2117,10 @@ class ImageListModel(QAbstractListModel):
         current image"). Only images that actually contain one of the tags are
         modified and written to disk.
         """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         image_indices = self._valid_indices(image_indices)
         if not image_indices or not tags:
             return
@@ -1831,6 +2163,10 @@ class ImageListModel(QAbstractListModel):
         separator (e.g. "a, b") is split into several tags, like the Add Tag
         box does, so the list matches what the caption file reloads as.
         """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         new_tags = [tag.strip() for tag in new_tag.split(self.tag_separator)
                     if tag.strip()]
         image_indices = self._valid_indices(image_indices)
@@ -1880,6 +2216,10 @@ class ImageListModel(QAbstractListModel):
     def rename_tags(self, old_tags: list[str], new_tag: str,
                     scope: Scope | str = Scope.ALL_IMAGES,
                     use_regex: bool = False):
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         pattern = re.compile(old_tags[0]) if use_regex else None
         self.add_to_undo_stack(
             action_name=f'Rename {pluralize("Tag", len(old_tags))}',
@@ -1923,6 +2263,10 @@ class ImageListModel(QAbstractListModel):
     def delete_tags(self, tags: list[str],
                     scope: Scope | str = Scope.ALL_IMAGES,
                     use_regex: bool = False):
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
         self.add_to_undo_stack(
             action_name=f'Delete {pluralize("Tag", len(tags))}',
             should_ask_for_confirmation=True)

@@ -792,6 +792,20 @@ class AutoCaptioner(QDockWidget):
         self._update_eject_button_state()
         self.is_captioning_changed.emit(is_captioning)
 
+    @Slot()
+    def _on_captioning_thread_finished(self):
+        self.set_is_captioning(False)
+        # Re-enable the button as "Start" once the run is over — except
+        # while a directory load is in flight, when a load-triggered
+        # cancel raced the load's start: then the load's end re-enables
+        # the button (as "Cancel" if a run is still in flight, as "Start"
+        # otherwise), and re-enabling now would let a run start against
+        # the placeholder rows.
+        if self.image_list_model.directory_load_worker is None:
+            self.start_cancel_button.setEnabled(True)
+        else:
+            self.start_cancel_button.setEnabled(False)
+
     @Slot(str)
     def update_console_text_edit(self, text: str):
         # '\x1b[A' is the ANSI escape sequence for moving the cursor up.
@@ -876,12 +890,10 @@ class AutoCaptioner(QDockWidget):
             self.caption_generated)
         self.captioning_thread.progress_bar_update_requested.connect(
             self.progress_bar.setValue)
-        self.captioning_thread.finished.connect(
-            lambda: self.set_is_captioning(False))
         self.captioning_thread.finished.connect(restore_stdout_and_stderr)
         self.captioning_thread.finished.connect(self.progress_bar.hide)
         self.captioning_thread.finished.connect(
-            lambda: self.start_cancel_button.setEnabled(True))
+            self._on_captioning_thread_finished)
         if show_alert_when_finished:
             self.captioning_thread.finished.connect(self.show_alert)
         # Redirect `stdout` and `stderr` so that the outputs are displayed in

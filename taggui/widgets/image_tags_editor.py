@@ -643,6 +643,19 @@ class ImageTagsEditor(QDockWidget):
                              self.tag_input_box):
             group_widget.installEventFilter(self)
 
+    def set_editing_enabled(self, enabled: bool):
+        """
+        Enable or disable every editing affordance of this pane. Used while
+        a directory load is in flight, when the rows are still placeholders
+        (the images' tags and descriptions are not loaded yet), so an edit
+        could not target a valid state. The model's own guards are the
+        backstop.
+        """
+        self.tag_input_box.setEnabled(enabled)
+        self.image_tags_list.setEnabled(enabled)
+        self.description_editor.setEnabled(enabled)
+        self.group_tags_panel.setEnabled(enabled)
+
     @Slot()
     def count_tokens(self):
         caption = self.tag_separator.join(

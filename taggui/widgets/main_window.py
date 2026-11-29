@@ -367,16 +367,30 @@ class MainWindow(QMainWindow):
         self.image_list_selection_model.clearCurrentIndex()
         self.centralWidget().setCurrentWidget(self.image_viewer)
         self.reload_directory_action.setDisabled(False)
-        self.image_tags_editor.tag_input_box.setDisabled(False)
-        self.auto_captioner.start_cancel_button.setDisabled(False)
+        # A directory load replaces the whole image list, so an in-flight
+        # captioning run would act on stale row indices: cancel it first.
+        # Its button stays enabled as "Cancel" until the run actually ends
+        # (see `_set_directory_load_in_progress`).
+        if self.auto_captioner.is_captioning:
+            self.auto_captioner.start_or_cancel_captioning()
         # The images are loaded on background threads. When the load is
         # complete, `directory_loaded` is emitted and `on_directory_loaded`
-        # selects the requested image.
+        # selects the requested image. While the load is in flight, the
+        # editing affordances are disabled (see
+        # `_set_directory_load_in_progress`).
         self.image_list_model.load_directory(path)
 
     @Slot()
     def on_directory_loaded(self):
-        """Select the requested image once the directory has loaded."""
+        """Populate the tag counter and the tag suggestions (they were left
+        untouched while the directory load was in flight) and select the
+        requested image once the directory has loaded."""
+        # The per-chunk `dataChanged` emissions of the load were skipped by
+        # `on_image_data_changed`, so this is the one place the tag counter
+        # sees the newly loaded images: a full recount, and the database's
+        # tag names re-queried (they may differ for a different folder).
+        self.tag_counter_model.count_tags(self.image_list_model.images)
+        self.invalidate_database_tag_names()
         row_count = self.proxy_image_list_model.rowCount()
         select_index = self._pending_select_index
         # If the selected image index is out of bounds due to images being
@@ -390,6 +404,33 @@ class MainWindow(QMainWindow):
         # therefore no first_image_rendered signal, so show the window now.
         if not self.image_list_model.images:
             self._show_window()
+
+    @Slot(bool)
+    def _set_directory_load_in_progress(self, in_progress: bool):
+        """
+        Enable or disable the editing affordances for the duration of a
+        directory load. While it is in flight, the list rows are still
+        placeholders (the images' tags, descriptions and thumbnails are not
+        loaded yet), so an edit could not target a valid state; the model's
+        own guards are the backstop.
+        """
+        self.image_tags_editor.set_editing_enabled(not in_progress)
+        self.find_and_replace_action.setEnabled(not in_progress)
+        self.batch_reorder_tags_action.setEnabled(not in_progress)
+        self.remove_duplicate_tags_action.setEnabled(not in_progress)
+        self.remove_empty_tags_action.setEnabled(not in_progress)
+        self.find_duplicates_action.setEnabled(not in_progress)
+        self.export_images_action.setEnabled(not in_progress)
+        # The captioner's Start/Cancel button: while a captioning run is in
+        # flight, it stays enabled as "Cancel" (a directory load cancels the
+        # run, see `load_directory`, and the run's `finished` handler
+        # re-enables and relabels the button when it ends); otherwise it is a
+        # Start button and is disabled for the duration of the load.
+        if self.auto_captioner.is_captioning:
+            self.auto_captioner.start_cancel_button.setEnabled(True)
+        else:
+            self.auto_captioner.start_cancel_button.setEnabled(
+                not in_progress)
 
     @Slot()
     def select_and_load_directory(self):
@@ -957,28 +998,30 @@ class MainWindow(QMainWindow):
         self.redo_action.triggered.connect(self.image_list_model.redo)
         self.redo_action.setDisabled(True)
         edit_menu.addAction(self.redo_action)
-        find_and_replace_action = QAction('Find and Replace...', parent=self)
-        find_and_replace_action.setShortcut(QKeySequence('Ctrl+R'))
-        find_and_replace_action.triggered.connect(
-            self.show_find_and_replace_dialog)
-        edit_menu.addAction(find_and_replace_action)
-        batch_reorder_tags_action = QAction('Batch Reorder Tags...',
-                                            parent=self)
-        batch_reorder_tags_action.setShortcut(QKeySequence('Ctrl+B'))
-        batch_reorder_tags_action.triggered.connect(
-            self.show_batch_reorder_tags_dialog)
-        edit_menu.addAction(batch_reorder_tags_action)
-        remove_duplicate_tags_action = QAction('Remove Duplicate Tags',
+        self.find_and_replace_action = QAction('Find and Replace...',
                                                parent=self)
-        remove_duplicate_tags_action.setShortcut(QKeySequence('Ctrl+D'))
-        remove_duplicate_tags_action.triggered.connect(
+        self.find_and_replace_action.setShortcut(QKeySequence('Ctrl+R'))
+        self.find_and_replace_action.triggered.connect(
+            self.show_find_and_replace_dialog)
+        edit_menu.addAction(self.find_and_replace_action)
+        self.batch_reorder_tags_action = QAction('Batch Reorder Tags...',
+                                                 parent=self)
+        self.batch_reorder_tags_action.setShortcut(QKeySequence('Ctrl+B'))
+        self.batch_reorder_tags_action.triggered.connect(
+            self.show_batch_reorder_tags_dialog)
+        edit_menu.addAction(self.batch_reorder_tags_action)
+        self.remove_duplicate_tags_action = QAction('Remove Duplicate Tags',
+                                                    parent=self)
+        self.remove_duplicate_tags_action.setShortcut(QKeySequence('Ctrl+D'))
+        self.remove_duplicate_tags_action.triggered.connect(
             self.remove_duplicate_tags)
-        edit_menu.addAction(remove_duplicate_tags_action)
-        remove_empty_tags_action = QAction('Remove Empty Tags', parent=self)
-        remove_empty_tags_action.setShortcut(QKeySequence('Ctrl+E'))
-        remove_empty_tags_action.triggered.connect(
+        edit_menu.addAction(self.remove_duplicate_tags_action)
+        self.remove_empty_tags_action = QAction('Remove Empty Tags',
+                                                parent=self)
+        self.remove_empty_tags_action.setShortcut(QKeySequence('Ctrl+E'))
+        self.remove_empty_tags_action.triggered.connect(
             self.remove_empty_tags)
-        edit_menu.addAction(remove_empty_tags_action)
+        edit_menu.addAction(self.remove_empty_tags_action)
 
         view_menu = menu_bar.addMenu('View')
         self.toggle_image_list_action.setCheckable(True)
@@ -1004,19 +1047,21 @@ class MainWindow(QMainWindow):
         view_menu.addAction(reset_to_defaults_action)
 
         tools_menu = menu_bar.addMenu('Tools')
-        export_images_action = QAction('Export Images...', parent=self)
-        export_images_action.setShortcut(QKeySequence('Ctrl+Shift+E'))
-        export_images_action.triggered.connect(self.show_export_images_dialog)
-        tools_menu.addAction(export_images_action)
+        self.export_images_action = QAction('Export Images...', parent=self)
+        self.export_images_action.setShortcut(QKeySequence('Ctrl+Shift+E'))
+        self.export_images_action.triggered.connect(
+            self.show_export_images_dialog)
+        tools_menu.addAction(self.export_images_action)
         # No keyboard shortcut: taggui-plus ships none either, and the
         # natural candidates (Ctrl+D, Ctrl+Shift+D) are taken or reserved.
         # The dialog's module (and its numpy/imagehash dependencies, used by
         # its Near Duplicates mode) is imported lazily when it is opened, so
         # they are never loaded at startup.
-        find_duplicates_action = QAction('Find Duplicates...', parent=self)
-        find_duplicates_action.triggered.connect(
+        self.find_duplicates_action = QAction('Find Duplicates...',
+                                              parent=self)
+        self.find_duplicates_action.triggered.connect(
             self.show_find_duplicates_dialog)
-        tools_menu.addAction(find_duplicates_action)
+        tools_menu.addAction(self.find_duplicates_action)
 
         help_menu = menu_bar.addMenu('Help')
         open_github_repository_action = QAction('GitHub', parent=self)
@@ -1140,6 +1185,8 @@ class MainWindow(QMainWindow):
             self.on_image_data_changed)
         self.image_list_model.update_undo_and_redo_actions_requested.connect(
             self.update_undo_and_redo_actions)
+        self.image_list_model.directory_load_in_progress_changed.connect(
+            self._set_directory_load_in_progress)
         self.image_list_model.directory_loaded.connect(
             self.on_directory_loaded)
         # Rows are inserted or removed from the proxy image list model when the
@@ -1374,6 +1421,12 @@ class MainWindow(QMainWindow):
         are set together for the same emission). This slot is the only
         `dataChanged` handler, and the connection is direct (same thread),
         so the flags are always consumed here.
+
+        While a directory load is in flight, the changed rows are the
+        chunk merges (the images' tags arriving in chunks): the tag counter
+        is left untouched until the load completes (the one full recount
+        happens in `on_directory_loaded`), but the flags are still
+        consumed and the tag editor is reloaded as usual.
         """
         if roles == [Qt.ItemDataRole.DecorationRole]:
             return
@@ -1384,6 +1437,16 @@ class MainWindow(QMainWindow):
         image_list_model._pending_tag_delta = None
         image_list_model._pending_description_only = False
         image_list_model._pending_sync_deltas = None
+        if (image_list_model.directory_load_worker is not None
+                and tag_delta is None and not description_only
+                and not sync_deltas):
+            # A directory load is in progress: these are the chunk merges
+            # (the images' tags arriving in chunks), and the tag counter is
+            # deliberately left untouched until the load completes (the one
+            # full recount happens in `on_directory_loaded`).
+            self.image_tags_editor.reload_image_tags_if_changed(
+                first_changed_index, last_changed_index)
+            return
         if description_only:
             # The description changed only: the tag counts are unchanged, so
             # neither the tag counter nor the tag suggestions need a refresh.
