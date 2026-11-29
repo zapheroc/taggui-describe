@@ -142,6 +142,10 @@ class DirectoryScanTask(QObject, QRunnable):
     A failed walk (the directory was removed or is unreadable) reports an
     empty list rather than failing the load.
 
+    When the load is superseded before the task starts, the task does none
+    of the work (its worker's `abandoned` flag is set; see
+    `ImageListModel.load_directory`).
+
     The task is added to a `registry` set and removed from it when it is
     done. The set keeps a strong reference to the task so that it is not
     garbage collected while the thread pool still references it.
@@ -151,7 +155,8 @@ class DirectoryScanTask(QObject, QRunnable):
     scan_complete = Signal(int, list)
 
     def __init__(self, directory_path: Path, image_suffixes: list,
-                 generation: int, registry: set):
+                 generation: int, worker: 'DirectoryLoadWorker',
+                 registry: set):
         QObject.__init__(self)
         QRunnable.__init__(self)
         # The thread pool must not delete the C++ object while Python may
@@ -160,11 +165,18 @@ class DirectoryScanTask(QObject, QRunnable):
         self.directory_path = directory_path
         self.image_suffixes = image_suffixes
         self.generation = generation
+        self.worker = worker
         self.registry = registry
         registry.add(self)
 
     @Slot()
     def run(self):
+        # The load was superseded while this task was still queued: the
+        # model loads a different directory now, so do none of the work
+        # (the generation checks would discard the result anyway).
+        if self.worker.abandoned.is_set():
+            self.registry.discard(self)
+            return
         image_paths: list[Path] = []
         try:
             file_paths = get_file_paths(self.directory_path)
@@ -199,6 +211,11 @@ class DirectoryLoadWorker(QObject):
     (from a worker thread, delivered to the connected slot on the GUI
     thread via a queued connection) with the paths whose images failed to
     load.
+
+    The worker also owns the load's `abandoned` flag: when a new load
+    supersedes this one, the model sets it, and the load's tasks that have
+    not started yet see it at the top of `run()` and do none of their work
+    (see `ImageListModel.load_directory`).
     """
     # (generation, failed paths)
     directory_loaded = Signal(int, list)
@@ -209,6 +226,14 @@ class DirectoryLoadWorker(QObject):
         self._lock = threading.Lock()
         self._pending_chunk_count = 0
         self._failed_paths: list[Path] = []
+        self.abandoned = threading.Event()
+
+    def abandon(self):
+        """
+        Mark the load as superseded, so that its tasks that have not
+        started yet do none of their work (see `load_directory`).
+        """
+        self.abandoned.set()
 
     def chunk_started(self):
         with self._lock:
@@ -232,6 +257,10 @@ class DirectoryLoadChunkTask(QObject, QRunnable):
     it could not be loaded (the file is gone or unreadable). The model
     merges the chunk's images into the placeholder rows in place (it never
     swaps the `Image` objects, so the rows stay stable).
+
+    When the load is superseded before the task starts, the task does none
+    of the work (its worker's `abandoned` flag is set; see
+    `ImageListModel.load_directory`).
 
     The task is added to a `registry` set and removed from it when it is
     done. The set keeps a strong reference to the task so that it is not
@@ -259,6 +288,12 @@ class DirectoryLoadChunkTask(QObject, QRunnable):
 
     @Slot()
     def run(self):
+        # The load was superseded while this task was still queued: the
+        # model loads a different directory now, so do none of the work
+        # (the generation checks would discard the result anyway).
+        if self.worker.abandoned.is_set():
+            self.registry.discard(self)
+            return
         images: list[Image] = []
         failed_paths: list[Path] = []
         for image_path in self.image_paths:
@@ -751,9 +786,14 @@ class ImageListModel(QAbstractListModel):
         self.thumbnail_generation += 1
         self.directory_load_generation += 1
         generation = self.directory_load_generation
-        # Discard the queued tasks of a superseded load (its in-flight tasks
-        # finish and are discarded by the generation checks).
-        self.directory_load_thread_pool.clear()
+        # Abandon the load this one supersedes: its tasks that have not
+        # started yet see the flag at the top of run() and do none of their
+        # work (the generation checks discard their results anyway), and
+        # every task that runs removes itself from the registry, so nothing
+        # leaks. The pool must not be cleared instead: a cleared task never
+        # runs and would never remove itself from the registry.
+        if self.directory_load_worker is not None:
+            self.directory_load_worker.abandon()
         # This load supersedes any previous one (whose result will be
         # discarded by the generation check): the worker is set as soon as
         # the load starts, so refreshes (and edits) are blocked while the
@@ -764,7 +804,7 @@ class ImageListModel(QAbstractListModel):
         self.directory_load_in_progress_changed.emit(True)
         self.directory_load_started.emit()
         scan_task = DirectoryScanTask(
-            directory_path, get_image_suffixes(), generation,
+            directory_path, get_image_suffixes(), generation, worker,
             self._running_tasks)
         scan_task.scan_complete.connect(self.on_directory_scan_finished)
         self.directory_load_thread_pool.start(scan_task)
