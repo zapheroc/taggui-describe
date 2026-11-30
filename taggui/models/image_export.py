@@ -27,7 +27,8 @@ class ExportResult:
     failed: list[tuple[Image, str]] = field(default_factory=list)
 
 
-def unique_name(base_name: str, used_names: set[str]) -> str:
+def unique_name(base_name: str, used_names: set[str],
+                forbidden_stems: set[str] = frozenset()) -> str:
     """
     `base_name` if it is not used, otherwise the first of
     `stem_1.suffix`, `stem_2.suffix`, ... that is not used.
@@ -35,14 +36,22 @@ def unique_name(base_name: str, used_names: set[str]) -> str:
     `used_names` contains casefolded names: `Cat.jpg` and `cat.jpg` collide
     because on case-insensitive file systems (Windows, macOS) they would
     overwrite each other.
+
+    `forbidden_stems` contains casefolded stems that no candidate (including
+    `base_name` itself) may use, whatever its number: `move_images_to_folder`
+    passes the stems of the caption files already in the destination, so a
+    renamed image is never placed next to a caption file it would silently
+    adopt (or that its own caption write would land on top of).
     """
-    if base_name.casefold() not in used_names:
-        return base_name
     stem, suffix = os.path.splitext(base_name)
-    number = 1
-    while f'{stem}_{number}{suffix}'.casefold() in used_names:
+    number = 0
+    while True:
+        candidate_stem = stem if number == 0 else f'{stem}_{number}'
+        candidate = f'{candidate_stem}{suffix}'
+        if (candidate.casefold() not in used_names
+                and candidate_stem.casefold() not in forbidden_stems):
+            return candidate
         number += 1
-    return f'{stem}_{number}{suffix}'
 
 
 def list_existing_names(destination: Path) -> set[str]:
