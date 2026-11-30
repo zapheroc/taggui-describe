@@ -119,11 +119,15 @@ class TagCounterModel(QAbstractListModel):
         `old_tags` to `new_tags`) without recounting every image. Used for
         the per-caption path, where a single image is updated and a full
         recount would be O(all images x tags). Repeated tags are handled
-        per occurrence, exactly as `count_tags` does.
+        per occurrence, exactly as `count_tags` does. `count > 0` rather
+        than `count` on purpose: a tag the counter does not hold (a
+        `Counter` returns 0 for it) would otherwise be stored with a count
+        of -1, and `del` of a missing key is a no-op for `Counter`, so an
+        out-of-sync counter recovers instead of drifting negative.
         """
         for tag in old_tags:
             count = self.tag_counter[tag] - 1
-            if count:
+            if count > 0:
                 self.tag_counter[tag] = count
             else:
                 del self.tag_counter[tag]
