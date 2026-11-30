@@ -43,9 +43,9 @@ does not):
   storage modes. See "Find Duplicates dialog" below.
 
 There is **no** web backend, CI, or package manifest
-(`pyproject.toml`/`setup.py`) — it is a plain script-based app. There is **no
-in-repo test suite**; the performance work was verified with a standalone suite
-in `/tmp/opencode/taggui-bench/scripts/test_fixes.py` (not part of the repo).
+(`pyproject.toml`/`setup.py`) — it is a plain script-based app. There **is**
+an in-repo pytest suite (`tests/`, ~500 fast tests + a few `slow` ones,
+gated code coverage) — see "Tests".
 
 ## Running it
 
@@ -80,6 +80,82 @@ in `/tmp/opencode/taggui-bench/scripts/test_fixes.py` (not part of the repo).
   current work-in-progress and known bugs.
 - The repo may contain local virtualenvs (`venv-desktop`, `venv-mobile`,
   `venv-test-final`) — gitignored, leave them alone.
+
+## Tests
+
+There is an in-repo pytest suite (`tests/`, 24 test files, ~500 fast tests
+plus 3 `slow` end-to-end pHash-scan tests). It verifies existing behavior —
+it is a regression net, not a spec. The full design, the per-module tier
+plan, and the measured numbers live in `dev_local/testing_plan.md`
+(gitignored — present on some machines; read it if it exists).
+
+- **Run it** (repo root, the venv with `requirements-dev.txt` installed):
+
+  ```
+  venv-desktop/bin/python -m pytest            # fast default, gated coverage
+  venv-desktop/bin/python -m pytest -m ""      # everything incl. the slow tests
+  venv-desktop/bin/python -m pytest --no-cov tests/test_x.py  # quick subset
+  # (also for `--collect-only` or any no-test run: the coverage gate
+  # fails when no tests execute)
+  ```
+
+  The default run is **headless and dependency-free**: offscreen Qt, no
+  network, no GPU, no display, and none of `torch`/`transformers`/
+  `onnxruntime`/`llama_cpp` are imported (a tier-0 subprocess check asserts
+  this). It is **sequential by contract** — process-global QSettings paths,
+  module globals, and single-writer SQLite DBs make xdist unsound.
+- **Configuration**: `pytest.ini` (`addopts` = `-ra -m "not slow and not
+  heavy" --cov=taggui --cov-fail-under=65`, the `slow`/`heavy` markers) and
+  `.coveragerc` (`source = taggui` — a *directory*, because the app imports
+  as top-level modules — with the gate omitting `run_gui.py` and the
+  real-model backends that only run with a model loaded). The coverage gate
+  fails the run if the total drops below the floor; the floor is
+  baseline-1 and should be **raised** when a change adds tests.
+- **Fixtures** (`tests/conftest.py`, `tests/helpers.py`):
+  - `fresh_settings` (autouse): QSettings pointed at a per-test temp INI.
+  - `isolated_env` (autouse): a per-test `XDG_DATA_HOME` (so the default
+    SQLite database path is temp and per-test) and yields the DB path.
+  - `stubbed_dialogs` (autouse): `get_confirmation_dialog_reply` patched
+    to always-Yes in every module that imported it, plus the
+    `QMessageBox` statics; `QFileDialog` is deliberately **not** stubbed —
+    tests that need it monkeypatch the name binding in the consuming
+    module (the module-level `from ... import` shadowing means a patch of
+    the definition site alone is invisible to it).
+  - `trash_stub`: stubs the app's `QFile` binding (renames into a temp
+    trash dir instead of the real Recycle Bin) — a class-level patch of
+    `QFile.moveToTrash` is a silent no-op in this PySide6 build.
+  - `load_images` / `make_image_list_model` / `main_window`: load a
+    directory of generated images into a fresh `ImageListModel`
+    (sqlite or text backend) or a full `MainWindow`, waiting for the
+    background directory load to finish.
+  - `make_image`/`make_duplicate` (`tests/helpers.py`): real decodable
+    files; "distinct" images use `os.urandom` pixels — the database is
+    keyed by **content hash**, so byte-identical images from a prior run
+    collide with its records and updates silently no-op.
+- **Test-file conventions** (hard-won, see `dev_local/testing_plan.md` §9
+  for the full list):
+  - `QWidget.isVisible()` is False for every child of a not-shown
+    top-level window — assert child visibility with `isVisibleTo(parent)`.
+  - `FilterLineEdit` instances are expensive to recreate in this PySide6
+    build; `tests/test_filters.py` keeps one long-lived module-level
+    singleton — do not regress that.
+  - Qt worker threads post events (e.g. `thumbnail_ready`) that are still
+    in the queue when a test's `blocker.wait()` returns; the dialog
+    fixture destroys its C++ objects via `deleteLater()` +
+    `processEvents()` on the GUI thread (never in the cyclic GC, which can
+    collect them mid event loop in a later test and segfault).
+  - `wait_for_pending_work()` must not be used mid-test to wait for batch
+    saves; use the model's `save_thread_pool.waitForDone()`.
+  - `qtbot.waitSignal(...)` returns a `SignalBlocker` immediately — wait
+    with `blocker.wait()`; `QItemSelectionModel.SelectionFlag` has no
+    `Add` (add = `SelectionFlag.Select`); `QTest.mouseClick` takes
+    `stateKey`/`pos` keywords.
+- **What is deliberately not tested**: the real-model captioning backends
+  (need a GPU + a model download — the subprocess protocol, the thread,
+  and the settings plumbing are covered instead), the paint paths and
+  flicker behavior of the big widgets (verified by hand in the GUI), and
+  the `QFileDialog`-driven flows (the helpers underneath —
+  `move_images_to_folder`, `trash_images` — are tested directly).
 
 ## Repository layout
 
@@ -1148,14 +1224,16 @@ outrun the model.
 
 ## Gotchas and known issues
 
-- **No in-repo tests.** Verify changes by running the GUI. The heavy ML
+- **Run the test suite after changes** (see "Tests"): the in-repo pytest
+  suite is the regression net (storage, filtering, tag operations, the
+  tag-counter deltas, the Find Duplicates dialog's state machine, the
+  captioning thread/subprocess plumbing, the lazy-startup invariant).
+  Real-model behavior is still verified by running the GUI — the heavy ML
   libraries are imported lazily (see "Lazy startup" below): the GUI starts
-  without loading `torch`/`transformers`/`onnxruntime`/`llama_cpp`, and each
-  captioner loads only its own backend when selected. The performance work
-  was verified with standalone suites (e.g.
-  `/tmp/opencode/taggui-bench/scripts/test_fixes.py`, not in the repo) —
-  re-run them after touching the taggers, the tag counter, or the
-  storage/suggestion paths.
+  without loading `torch`/`transformers`/`onnxruntime`/`llama_cpp`, and
+  each captioner loads only its own backend when selected. The earlier
+  standalone perf suite (`/tmp/opencode/taggui-bench/scripts/test_fixes.py`,
+  not in the repo) is superseded by it for regression purposes.
 - **The database is keyed by content hash, not path.** Copying an image file
   into the folder (or a byte-identical file in another folder) shares the
   original's record and tags — that is a feature, but it means byte-identical
