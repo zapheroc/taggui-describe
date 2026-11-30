@@ -1234,7 +1234,11 @@ class ImageListModel(QAbstractListModel):
             # Only tags and descriptions changed: the existing thumbnails are
             # still valid, so generate only the ones that are missing.
             self.start_thumbnail_generation_for_rows(changed_rows)
-        return structure_changed, changed_rows
+        # A content replacement counts as a structure change (see the
+        # docstring): the caller's "structure changed and no rows changed"
+        # check still identifies the pure add/remove case, because a content
+        # change always reports its row in `changed_rows`.
+        return structure_changed or content_changed, changed_rows
 
     def start_thumbnail_generation(self):
         """Start generating thumbnails for every loaded image, on background

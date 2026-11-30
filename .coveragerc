@@ -1,0 +1,21 @@
+# Code coverage for the TagGUI-Describe test suite.
+#
+# The app is not a package: the modules are imported as top-level
+# (`utils.settings`, `models.image_storage`, ...) with the `taggui/`
+# directory on sys.path, so the coverage source is that directory.
+[run]
+source = taggui
+relative_files = True
+omit =
+    # Entry point (creates the QApplication; exercised by hand).
+    run_gui.py
+    # The real-model backend code: its bodies only run with a model loaded
+    # (a GPU + a model download), which the suite deliberately never does.
+    # They stay in the HTML report; only the gate omits them.
+    auto_captioning/models/*
+    auto_captioning/transformers_captioning_model.py
+    auto_captioning/llama_captioning_model.py
+    auto_captioning/model_worker.py
+
+[report]
+show_missing = True

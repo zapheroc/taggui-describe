@@ -96,6 +96,28 @@ python taggui/run_gui.py
 - Linux users: You may need to install `libxcb-cursor0`.
   (See [this Stack Overflow answer](https://stackoverflow.com/a/75941575).)
 
+## Testing
+
+The repository includes a test suite (`tests/`) that runs headless — no
+display, GPU, or network needed — and finishes in about 15 seconds.
+From the app folder, with the virtual environment activated:
+
+```bash
+pip install -r requirements-dev.txt  # once: the test dependencies
+python -m pytest                     # the fast suite (the default)
+python -m pytest -m ""               # all tests, including the slow scans
+```
+
+The fast suite reports code coverage on every run and fails if it drops
+below the configured floor.
+To generate a browsable HTML coverage report:
+
+```bash
+python -m pytest --cov-report=html:coverage_html
+```
+
+then open `coverage_html/index.html` in a browser.
+
 ## Usage
 
 Load the directory containing your images by clicking the `Load Directory`

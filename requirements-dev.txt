@@ -1,0 +1,6 @@
+# Testing (not needed to run the app — see `dev_local/testing_plan.md`).
+# Install into the same venv as `requirements.txt`:
+#   pip install -r requirements.txt -r requirements-dev.txt
+pytest>=8.2 # 9.2.0
+pytest-qt>=4.4 # 4.5.0
+pytest-cov>=6.0 # 7.1.0
