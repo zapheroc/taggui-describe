@@ -508,6 +508,16 @@ class MainWindow(QMainWindow):
         # The directory was changed (or reloaded) while the scan was running.
         if result.directory_path != self.directory_path:
             return
+        if self.image_list_model.directory_load_worker is not None:
+            # A full directory load superseded this refresh (it started
+            # before the load and finished during it). Applying the diff
+            # would interleave its row insertions and removals with the
+            # load's own: the load's placeholder `beginInsertRows` assumes
+            # an empty list, and a removal would leave the load's
+            # `_path_to_row` map stale. The load's `directory_loaded`
+            # shows the current state anyway (see
+            # `refresh_changed_image_files`).
+            return
         structure_changed, changed_rows = (
             self.image_list_model.apply_refresh_result(result))
         if structure_changed and not changed_rows:

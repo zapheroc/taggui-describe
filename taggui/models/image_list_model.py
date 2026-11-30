@@ -1068,6 +1068,11 @@ class ImageListModel(QAbstractListModel):
         recounted and the undo history cleared), and the rows of the images
         whose data changed.
         """
+        # A directory load is in progress (see
+        # `MainWindow.on_refresh_complete`): it replaces the whole list, so
+        # the diff must not be applied against it.
+        if self.directory_load_worker is not None:
+            return (False, [])
         structure_changed = False
         content_changed = False
         changed_rows = []
