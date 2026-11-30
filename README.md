@@ -98,8 +98,8 @@ python taggui/run_gui.py
 
 ## Testing
 
-The repository includes a test suite (`tests/`) that runs headless — no
-display, GPU, or network needed — and finishes in about 15 seconds.
+The repository includes a test suite (`tests/`) that runs headless, no
+display, GPU, or network needed.
 From the app folder, with the virtual environment activated:
 
 ```bash
