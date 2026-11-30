@@ -15,7 +15,8 @@ from PySide6.QtGui import (QColor, QContextMenuEvent, QDesktopServices,
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget,
                                QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QListView, QMenu, QMessageBox, QPushButton,
+                               QListView, QMenu, QMessageBox, QProgressBar,
+                               QPushButton,
                                QStyle, QStyleOptionViewItem,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 from pyparsing import (CaselessKeyword, CaselessLiteral, Group, OpAssoc,
@@ -571,9 +572,9 @@ class ImageListView(QListView):
         copy_tags_action.setShortcut('Ctrl+C')
         copy_tags_action.triggered.connect(
             self.copy_selected_image_tags)
-        paste_tags_action = self.addAction('Paste Tags')
-        paste_tags_action.setShortcut('Ctrl+V')
-        paste_tags_action.triggered.connect(
+        self.paste_tags_action = self.addAction('Paste Tags')
+        self.paste_tags_action.setShortcut('Ctrl+V')
+        self.paste_tags_action.triggered.connect(
             self.paste_tags)
         self.copy_file_names_action = self.addAction('Copy File Name')
         self.copy_file_names_action.setShortcut('Ctrl+Alt+C')
@@ -613,7 +614,7 @@ class ImageListView(QListView):
         self.context_menu.addAction(invert_selection_action)
         self.context_menu.addSeparator()
         self.context_menu.addAction(copy_tags_action)
-        self.context_menu.addAction(paste_tags_action)
+        self.context_menu.addAction(self.paste_tags_action)
         self.context_menu.addAction(self.copy_file_names_action)
         self.context_menu.addAction(self.copy_paths_action)
         self.context_menu.addSeparator()
@@ -1022,6 +1023,16 @@ class ImageListView(QListView):
 
     @Slot()
     def update_context_menu_actions(self):
+        # While a directory is loading, the rows are still placeholders
+        # (the tags and content of the images are not loaded yet), so the
+        # actions that change files or tags are disabled (the model guards
+        # them too).
+        directory_load_in_progress = (
+            self.proxy_image_list_model.sourceModel()
+            .directory_load_worker is not None)
+        self.paste_tags_action.setEnabled(not directory_load_in_progress)
+        self.move_images_action.setEnabled(not directory_load_in_progress)
+        self.delete_images_action.setEnabled(not directory_load_in_progress)
         selected_image_count = len(self.selectedIndexes())
         copy_file_names_action_name = (
             f'Copy File {pluralize("Name", selected_image_count)}')
@@ -1055,7 +1066,8 @@ class ImageListView(QListView):
         self.delete_duplicates_action.setEnabled(
             bool(context_image is not None
                  and context_image.content_hash
-                 and context_image.duplicate_count > 1))
+                 and context_image.duplicate_count > 1
+                 and not directory_load_in_progress))
 
 
 def make_duplicates_icon() -> QIcon:
@@ -1106,6 +1118,13 @@ class ImageList(QDockWidget):
         # Duplicates are detected by content hash in both storage modes, so
         # the button is always visible.
         selection_mode_layout.addWidget(self.filter_duplicates_button)
+        # The directory-loading progress bar, shown under the Selection mode
+        # row only while a directory load is in flight. It mirrors the
+        # Auto-Captioner's bar: indeterminate while the file paths are being
+        # scanned, then a count of the loaded images.
+        self.loading_progress_bar = QProgressBar()
+        self.loading_progress_bar.setFormat('%v / %m images loaded (%p%)')
+        self.loading_progress_bar.hide()
         self.list_view = ImageListView(self, proxy_image_list_model,
                                        tag_separator, image_width)
         self.image_index_label = QLabel()
@@ -1114,6 +1133,7 @@ class ImageList(QDockWidget):
         layout = QVBoxLayout(container)
         layout.addLayout(filter_layout)
         layout.addLayout(selection_mode_layout)
+        layout.addWidget(self.loading_progress_bar)
         layout.addWidget(self.list_view)
         layout.addWidget(self.image_index_label)
         self.setWidget(container)
@@ -1121,6 +1141,32 @@ class ImageList(QDockWidget):
         self.selection_mode_combo_box.currentTextChanged.connect(
             self.set_selection_mode)
         self.set_selection_mode(self.selection_mode_combo_box.currentText())
+
+        # Show the progress bar for the duration of a directory load.
+        source_model = self.proxy_image_list_model.sourceModel()
+        source_model.directory_load_started.connect(
+            self._on_directory_load_started)
+        source_model.directory_load_progress.connect(
+            self._on_directory_load_progress)
+        source_model.directory_loaded.connect(self._on_directory_loaded)
+
+    @Slot()
+    def _on_directory_load_started(self):
+        # The file paths are being scanned: there are no counts to show
+        # yet, so the bar runs in the indeterminate style.
+        self.loading_progress_bar.setRange(0, 0)
+        self.loading_progress_bar.setFormat('Scanning directory...')
+        self.loading_progress_bar.show()
+
+    @Slot(int, int)
+    def _on_directory_load_progress(self, loaded: int, total: int):
+        self.loading_progress_bar.setRange(0, total)
+        self.loading_progress_bar.setFormat('%v / %m images loaded (%p%)')
+        self.loading_progress_bar.setValue(loaded)
+
+    @Slot()
+    def _on_directory_loaded(self):
+        self.loading_progress_bar.hide()
 
     def set_selection_mode(self, selection_mode: str):
         if selection_mode == SelectionMode.DEFAULT:
