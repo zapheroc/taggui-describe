@@ -136,6 +136,15 @@ def move_images_to_folder(parent, image_paths: list[Path],
                               for image_path in all_image_paths)
     existing_names = list_existing_names(destination)
     destination_key = os.path.normcase(str(destination.resolve()))
+    # Stems (casefolded, like `existing_names`) of the caption files already
+    # in `destination`. No image may be moved under a name with one of those
+    # stems, whatever its number: its caption file would be placed on top of
+    # the existing one (the write below would fail after the image had
+    # already been moved) and, on the next load, the image would silently
+    # adopt the foreign caption.
+    existing_caption_stems = {os.path.splitext(name)[0]
+                              for name in existing_names
+                              if name.endswith('.txt')}
     errors = []
     moved = []
     skipped = 0
@@ -149,16 +158,14 @@ def move_images_to_folder(parent, image_paths: list[Path],
             # The image is already in the destination folder.
             skipped += 1
             continue
-        stem, _suffix = os.path.splitext(image_path.name)
         # `existing_names` holds the names already in `destination`,
-        # `used_names` the names planned for earlier images of the batch. If
-        # the image's caption file would be placed on top of an existing one
-        # (or the image would silently adopt one), its own name is forbidden
-        # as well, so it gets a numeric suffix.
-        forbidden = existing_names | used_names
-        if f'{stem}.txt'.casefold() in existing_names:
-            forbidden.add(image_path.name.casefold())
-        name = unique_name(image_path.name, forbidden)
+        # `used_names` the names planned for earlier images of this batch,
+        # and `existing_caption_stems` the stems of the caption files already
+        # in `destination` (see above): every candidate must be free of all
+        # three, so the image is never placed under a name whose caption
+        # file it would silently adopt (or overwrite).
+        name = unique_name(image_path.name, existing_names | used_names,
+                           existing_caption_stems)
         used_names.add(name.casefold())
         destination_path = destination / name
         try:
