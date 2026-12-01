@@ -1395,6 +1395,83 @@ class TestDestructiveActions:
         assert dialog._groups  # the results are kept
         assert dialog.status_label.text() == status_before
 
+    def test_move_others_remembers_destination(self, scanned_dialog,
+                                               monkeypatch, tmp_path,
+                                               stubbed_dialogs):
+        # The move picker opens in the folder duplicates were last moved
+        # to (the `duplicate_move_directory` setting), falling back to the
+        # app's directory until one has been chosen.
+        dialog, model, base, copy = scanned_dialog
+        first = tmp_path / 'first'
+        first.mkdir()
+        second = tmp_path / 'second'
+        second.mkdir()
+        app_dir = tmp_path / 'app'
+        app_dir.mkdir()
+        get_settings().setValue('directory_path', str(app_dir))
+
+        opened_in = []
+
+        class _PickFileDialog:
+            @staticmethod
+            def getExistingDirectory(parent, title, directory):
+                opened_in.append(directory)
+                return str(first) if len(opened_in) == 1 else str(second)
+
+        monkeypatch.setattr(fdd, 'QFileDialog', _PickFileDialog)
+
+        dialog.move_others()
+        # Nothing was remembered yet: the picker opened at the app's
+        # directory, and the chosen folder is remembered.
+        assert opened_in == [str(app_dir)]
+        assert get_settings().value('duplicate_move_directory') == \
+            str(first)
+        assert (first / base.path.name).exists()
+        assert dialog._groups == []
+
+        # Restore the moved image and rescan: the next move's picker opens
+        # in the remembered folder, which is replaced by this move's pick.
+        base.path.write_bytes((first / base.path.name).read_bytes())
+        dialog.start_scan()
+        _wait_for_scanner(dialog)
+        assert len(dialog._groups) == 1
+
+        dialog.move_others()
+        assert opened_in == [str(app_dir), str(first)]
+        assert get_settings().value('duplicate_move_directory') == \
+            str(second)
+        # Exactly one of the two copies is in the new folder now (the
+        # keeper is whichever the keep rule picked after the restore).
+        assert len(list(second.iterdir())) == 1
+        assert dialog._groups == []
+
+    def test_move_directory_start_dir_fallback(self, make_dialog,
+                                               load_images, tmp_path):
+        model = load_images(_populate_duplicates)
+        dialog = make_dialog(model)
+        app_dir = tmp_path / 'app'
+        app_dir.mkdir()
+        get_settings().setValue('directory_path', str(app_dir))
+
+        # Nothing remembered: the app's directory.
+        assert dialog._move_directory_start_dir() == str(app_dir)
+
+        # Remembered and present: the remembered folder.
+        remembered = tmp_path / 'moved'
+        remembered.mkdir()
+        get_settings().setValue('duplicate_move_directory',
+                                str(remembered))
+        assert dialog._move_directory_start_dir() == str(remembered)
+
+        # Remembered but gone: back to the app's directory.
+        remembered.rmdir()
+        assert dialog._move_directory_start_dir() == str(app_dir)
+
+        # Neither remembered nor an app directory: empty.
+        get_settings().remove('duplicate_move_directory')
+        get_settings().remove('directory_path')
+        assert dialog._move_directory_start_dir() == ''
+
     def test_tag_others(self, make_dialog, load_images, stubbed_dialogs):
         dialog, model, group, group_cards = _near_pair_dialog(
             make_dialog, load_images)

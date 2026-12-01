@@ -542,7 +542,11 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   rule (unchecking the other kept images).
 - **Settings** (QSettings-backed widgets, persisted): `duplicate_scan_scope`
   (`'All images'` default), `duplicate_keep_rule` (`'Largest resolution'`
-  default), `duplicate_merge_tags` (default `False`), `similarity_mode`
+  default), `duplicate_merge_tags` (default `False`), `duplicate_move_directory`
+  (the folder the "Move to folder..." picker opens at — the last folder
+  duplicates were moved to, written by `_perform_move`; empty means the
+  app's directory, and a remembered folder that no longer exists falls back
+  to it), `similarity_mode`
   (`'Duplicates'` default), `similarity_phash_max_distance` (6),
   `similarity_match_mirrored` (False), `similarity_show_ignored` (True —
   whether ignored groups are shown in black and white or hidden entirely).

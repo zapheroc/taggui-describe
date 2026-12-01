@@ -2447,6 +2447,19 @@ class FindDuplicatesDialog(QDialog):
     def move_others(self):
         self._perform_move(self._keeper_targets(), None)
 
+    def _move_directory_start_dir(self) -> str:
+        """
+        The folder the move picker opens at: the folder duplicates were
+        last moved to (the `duplicate_move_directory` setting, written by
+        `_perform_move`), or the app's directory if none was remembered
+        yet or the remembered folder no longer exists.
+        """
+        remembered = (self.settings.value('duplicate_move_directory',
+                                          type=str) or '')
+        if remembered and Path(remembered).is_dir():
+            return remembered
+        return self.settings.value('directory_path', type=str) or ''
+
     def _perform_move(self, pairs, group_cards):
         """Move the groups' non-kept images to a folder (both the
         dialog's global move button and a group's own move button go
@@ -2464,9 +2477,13 @@ class FindDuplicatesDialog(QDialog):
             folder_word = 'duplicates'
         destination = QFileDialog.getExistingDirectory(
             self, f'Select a folder to move the {folder_word} into',
-            self.settings.value('directory_path', type=str) or '')
+            self._move_directory_start_dir())
         if not destination:
             return
+        # Remember where the picker was sent, so it opens in the folder the
+        # duplicates were last moved to (the "Export Images" dialog behaves
+        # the same way for its output folder).
+        self.settings.setValue('duplicate_move_directory', destination)
         lookup = self._image_lookup()
         moved_pairs = move_images_to_folder(
             self, [member.path for member in targets], Path(destination),
