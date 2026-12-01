@@ -34,7 +34,8 @@ from pathlib import Path
 
 import pytest
 from PIL import Image as PilImage
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QRadioButton
 
 import dialogs.find_duplicates_dialog as fdd
@@ -359,6 +360,26 @@ def _load_directory(model, populate, qtbot, tmp_path):
     return model
 
 
+def _fake_preview_dialog(monkeypatch) -> list:
+    """Replace `fdd._PreviewDialog` with a recorder (no viewer, no
+    `exec`); return the list of `(keep_widgets, index)` calls it gets."""
+    calls = []
+
+    class _FakePreviewDialog:
+        def __init__(self, parent, keep_widgets, index, thumbnails=None,
+                     stats=None, relations=None):
+            calls.append((keep_widgets, index))
+
+        def setAttribute(self, *args):
+            pass
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(fdd, '_PreviewDialog', _FakePreviewDialog)
+    return calls
+
+
 def _populate_duplicates(directory):
     """Two byte-identical images (one duplicate group) plus one unique
     image. The mtimes are set explicitly: the copy is the newer of the
@@ -612,6 +633,105 @@ class TestDuplicatesRendering:
         group_cards.expand()
         assert group_cards.shown_count == 13
         assert len(group_cards.cards) == 13
+
+    def test_more_tile_click_defers_the_expand(self, make_dialog,
+                                               image_list_model, qtbot,
+                                               tmp_path):
+        # Clicking the "+N more" tile re-populates the card row, and
+        # `setWidget` deletes the previously set row — i.e. this very tile,
+        # whose click handler is still on the stack — so the expand is
+        # deferred to the next event loop pass (a synchronous expand
+        # destroys the tile mid-event and segfaults).
+        def populate(directory):
+            base = make_image(directory / 'base.png')
+            for index in range(1, 13):  # 13 copies in total
+                make_duplicate(base, directory / f'copy{index:02d}.png')
+            make_image(directory / 'unique.png')
+        _load_directory(image_list_model, populate, qtbot, tmp_path)
+        dialog = make_dialog(image_list_model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+
+        group_cards = dialog._group_cards[0]
+        assert group_cards.shown_count == 12
+        row = group_cards.cards_scroll.widget()
+        more_tile = next(label for label in
+                         row.findChildren(fdd._ClickableLabel)
+                         if 'more' in label.text())
+        assert more_tile.text().startswith('+1 more')
+
+        # A real left press on the tile: the handler runs and survives.
+        QTest.mouseClick(more_tile, Qt.MouseButton.LeftButton)
+        # Not yet: the expand is deferred behind this very event.
+        assert not group_cards.expanded
+        deadline = time.time() + 10
+        while not group_cards.expanded and time.time() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert group_cards.expanded
+        assert group_cards.shown_count == 13
+        assert len(group_cards.cards) == 13
+
+    def test_preview_expands_the_group(self, make_dialog, image_list_model,
+                                       qtbot, tmp_path, monkeypatch):
+        # Opening the preview from a collapsed group expands it first: the
+        # viewer pages through (and counts) every image of the group, and
+        # the card row shows the full set behind the preview. The expand
+        # re-populates the row (deleting the clicked card's widget), so it
+        # must not run inside the click event — the preview opens from the
+        # deferred re-invocation instead.
+        def populate(directory):
+            base = make_image(directory / 'base.png')
+            for index in range(1, 13):  # 13 copies in total
+                make_duplicate(base, directory / f'copy{index:02d}.png')
+            make_image(directory / 'unique.png')
+        _load_directory(image_list_model, populate, qtbot, tmp_path)
+        dialog = make_dialog(image_list_model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+
+        group_cards = dialog._group_cards[0]
+        assert group_cards.shown_count == 12
+        calls = _fake_preview_dialog(monkeypatch)
+
+        # A real left press on the 5th shown card's thumbnail (the exact
+        # path the deferral protects: the press handler is still on the
+        # stack when the deferred re-populate deletes the card row).
+        card, member = group_cards.cards[4]
+        QTest.mouseClick(card._preview_zone, Qt.MouseButton.LeftButton)
+        # Not yet: the preview is deferred behind the re-populate.
+        assert calls == []
+        deadline = time.time() + 10
+        while not calls and time.time() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert len(calls) == 1
+        keep_widgets, index = calls[0]
+        # The preview sees the whole group (not the first dozen) and
+        # starts at the clicked image.
+        assert len(keep_widgets) == 13
+        assert index == 4
+        assert _member_image(keep_widgets[4][1]).path == \
+            _member_image(member).path
+        # The group's row is expanded behind the preview.
+        assert group_cards.expanded
+        assert group_cards.shown_count == 13
+
+    def test_preview_small_group_opens_without_deferral(
+            self, scanned_dialog, monkeypatch):
+        # A group with no hidden members opens the preview synchronously
+        # (no deferral pass) and stays collapsed.
+        dialog, _model, _base, _copy = scanned_dialog
+        group_cards = dialog._group_cards[0]
+        calls = _fake_preview_dialog(monkeypatch)
+
+        dialog._show_preview(group_cards, group_cards.cards[0][1])
+
+        assert len(calls) == 1  # before any event loop pass
+        keep_widgets, index = calls[0]
+        assert len(keep_widgets) == 2
+        assert index == 0
+        assert not group_cards.expanded
 
     def test_ignore_persists_exact_key(self, scanned_dialog):
         dialog, _model, _base, copy = scanned_dialog

@@ -47,11 +47,18 @@ if str(REPO_ROOT) not in sys.path:
 
 @pytest.fixture(scope='session', autouse=True)
 def _qsettings_path(tmp_path_factory):
-    """Redirect the process-global QSettings INI into a session temp dir."""
-    from PySide6.QtCore import QSettings
-    QSettings.setPath(QSettings.Format.IniFormat,
-                      QSettings.Scope.UserScope,
-                      str(tmp_path_factory.mktemp('qsettings')))
+    """Redirect the process-global QSettings INI into a session temp dir.
+
+    `QSettings.setPath` is a silent no-op in the installed PySide6 (the
+    INI stays at the real config location), but Qt resolves the INI
+    location from `XDG_CONFIG_HOME` when each QSettings object is
+    constructed, so pointing that env var at a session temp dir works.
+    No app module constructs a QSettings at import time, so session
+    scope (before the first test) is early enough. Without this, every
+    test's `clear()`/`sync()` would wipe and rewrite the developer's
+    real settings file.
+    """
+    os.environ['XDG_CONFIG_HOME'] = str(tmp_path_factory.mktemp('qsettings'))
     yield
 
 

@@ -2172,7 +2172,35 @@ class FindDuplicatesDialog(QDialog):
 
     def _show_preview(self, group_cards, member):
         """Open a large preview that can cycle through the group's images
-        and let the user change which ones are kept."""
+        and let the user change which ones are kept.
+
+        The preview pages through (and counts) the group's *shown* cards
+        and shares their keep widgets with it, so a group still collapsed
+        behind its "+N more" tile is expanded first: the viewer then sees
+        every image of the group, not just the first dozen. The expand
+        re-populates the card row — `setWidget` deletes the previously
+        set row, i.e. the widget emitting this very click — so it cannot
+        run inside the click event: on the next event loop pass the
+        group is expanded and the preview opened from the re-invocation,
+        which then sees the expanded cards (the dialog is modal, so
+        nothing can run in between)."""
+        if (group_cards is not None
+                and not group_cards.expanded
+                and len(group_cards.keep_widgets)
+                < len(_group_members(group_cards.group))):
+
+            def _expand_and_show():
+                # The results may have been rebuilt between the click and
+                # this pass (a fast "Scan", a regroup, a "Show ignored"
+                # toggle): then this card's box is gone, and the preview
+                # must not open on it.
+                if group_cards not in self._group_cards:
+                    return
+                group_cards.expand()
+                self._show_preview(group_cards, member)
+
+            QTimer.singleShot(0, _expand_and_show)
+            return
         if group_cards is not None and group_cards.keep_widgets:
             keep_widgets = [(widget, _member_image(m))
                              for (widget, m) in group_cards.keep_widgets]
@@ -2888,7 +2916,19 @@ class _GroupCards:
             more_tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
             more_tile.setFrameShape(QFrame.Shape.StyledPanel)
             more_tile.setCursor(Qt.CursorShape.PointingHandCursor)
-            more_tile.clicked.connect(self.expand)
+            # The expand re-populates the row, and `setWidget` deletes the
+            # previously set row — i.e. this very tile, whose click
+            # handler is still on the stack, which a synchronous expand
+            # destroys mid-event (a segfault). Defer it to the next event
+            # loop pass — and only if the group's box is still the one
+            # shown then (a rebuild in between has already taken it down).
+            def _expand_deferred():
+                if self not in self.dialog._group_cards:
+                    return
+                self.expand()
+
+            more_tile.clicked.connect(
+                lambda: QTimer.singleShot(0, _expand_deferred))
             # In an ignored group the tile is rendered in black and white
             # by the disabled card area, like the cards.
             cards_layout.addWidget(more_tile)

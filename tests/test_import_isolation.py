@@ -26,10 +26,6 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import sys
 sys.path.insert(0, {taggui_dir!r})
-# Never touch the developer's real settings from a test subprocess.
-from PySide6.QtCore import QSettings
-QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
-                  {settings_dir!r})
 """
 
 _CHECK = """
@@ -46,14 +42,18 @@ def _run_clean(import_statement: str, extra_assert: str = '',
     isolated = (tmp_path if tmp_path is not None
                 else Path('/tmp/opencode/taggui-tests-subprocess'))
     isolated.mkdir(parents=True, exist_ok=True)
-    code = _PROLOGUE.format(taggui_dir=str(TAGGUI_DIR),
-                            settings_dir=str(isolated / 'qsettings'))
+    code = _PROLOGUE.format(taggui_dir=str(TAGGUI_DIR))
     code += _CHECK.format(import_statement=import_statement, heavy=HEAVY_MODULES)
     code += extra_assert
     result = subprocess.run(
         [sys.executable, '-c', code],
         capture_output=True, text=True, timeout=300,
         env={**os.environ,
+             # `QSettings.setPath` is a no-op in the installed PySide6, so
+             # the QSettings INI is isolated the same way as the data and
+             # cache dirs: Qt resolves it from `XDG_CONFIG_HOME` when each
+             # QSettings object is constructed.
+             'XDG_CONFIG_HOME': str(isolated / 'qsettings'),
              'XDG_DATA_HOME': str(isolated / 'xdg-data'),
              'XDG_CACHE_HOME': str(isolated / 'xdg-cache')})
     if result.returncode != 0:

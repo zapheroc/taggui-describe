@@ -20,6 +20,16 @@ def test_settings_start_from_defaults(settings):
     assert get_settings().value('tag_separator', type=str) == 'SOMETHING'
 
 
+def test_settings_ini_is_redirected():
+    # The suite must never touch the developer's real settings file: the
+    # QSettings INI resolves under the session temp `XDG_CONFIG_HOME`
+    # (see `_qsettings_path` in conftest — `QSettings.setPath` is a silent
+    # no-op in the installed PySide6, so the env var is the mechanism).
+    import os
+    settings = QSettings('taggui', 'taggui')
+    assert settings.fileName().startswith(os.environ['XDG_CONFIG_HOME'])
+
+
 def test_settings_default_tag_separator():
     # `insert_space_after_tag_separator` defaults to True.
     assert get_tag_separator() == ', '
