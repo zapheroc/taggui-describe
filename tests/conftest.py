@@ -256,31 +256,42 @@ def load_images(image_list_model, tmp_path, qtbot):
 
 
 @pytest.fixture
-def main_window(qapp, qtbot):
+def main_window(qapp):
     """A fully constructed and shown `MainWindow` (no directory loaded).
 
-    `qtbot.add_widget` only tracks the widget for teardown — it does not
-    show it — and the panes' visibility state and keyboard events need a
-    shown top-level window, so the fixture shows it (and lets the posted
-    show events be delivered).
+    The panes' visibility state and keyboard events need a shown top-level
+    window, so the fixture shows it (and lets the posted show events be
+    delivered).
 
-    Teardown drains the model's own pools (directory load, thumbnails,
-    saves) and the global pool (the tag-name query and the thumbnail-cache
-    eviction task run there), so no worker outlives the window it reports
-    to.
+    Teardown is explicit — the window is deliberately NOT registered with
+    `qtbot.add_widget`: its `_close_widgets` teardown `deleteLater()`s the
+    widget without draining the event loop, so the window would die on the
+    *next* test's event-loop pass, and the workers' queued signals (the
+    last `thumbnail_ready` / `names_ready` deliveries, posted before the
+    pools drained) could be dispatched into the destroyed window — the
+    suite's known mid-event-loop segfault/hang class. Instead, like the
+    `make_dialog` fixture in `test_find_duplicates_dialog.py`: drain the
+    model's own pools (directory load, thumbnails, saves) and the global
+    pool (the tag-name query and the thumbnail-cache eviction task run
+    there) so no worker outlives the window, dispatch the still-queued
+    worker events *while the window is alive*, then destroy the C++ object
+    via the deferred delete on this (GUI) thread, outside any running
+    event loop.
     """
     from PySide6.QtCore import QCoreApplication, QThreadPool
 
     from widgets.main_window import MainWindow
 
     window = MainWindow(qapp)
-    qtbot.add_widget(window)
     window.show()
     QCoreApplication.processEvents()
     yield window
     window.close()
     window.image_list_model.wait_for_pending_work()
     QThreadPool.globalInstance().waitForDone(10_000)
+    QCoreApplication.processEvents()
+    window.deleteLater()
+    QCoreApplication.processEvents()
 
 
 @pytest.fixture
