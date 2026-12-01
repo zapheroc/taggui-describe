@@ -307,7 +307,12 @@ def test_update_tag_suggestions_starts_one_task_on_cache_miss(
 
     # The worker reports the names; they are cached and merged in.
     task = created[0]
-    qtbot.waitSignal(task.names_ready, timeout=30_000)
+    # `waitSignal` only builds the blocker; `wait()` does the waiting. A
+    # discarded blocker leaves its `_quit_loop_by_signal` slot queued on the
+    # GUI thread, and once the task (the sender) is collected the queued
+    # call targets a reclaimed event loop -> segfault in a later test.
+    blocker = qtbot.waitSignal(task.names_ready, timeout=30_000)
+    blocker.wait()
     # The slot that caches the names runs on the GUI thread, queued after
     # the worker's emission: let it run before asserting.
     _process_until(lambda: main_window._cached_database_tag_names is not None)
