@@ -543,12 +543,18 @@ class MainWindow(QMainWindow):
         settings_dialog = SettingsDialog(parent=self)
         settings_dialog.variant_grid_overlay_settings_changed.connect(
             self.image_viewer.refresh_grid_overlay_style)
+        settings_dialog.image_list_resolution_badge_settings_changed.connect(
+            self.refresh_image_list_resolution_badge_style)
         settings_dialog.storage_backend_change_requested.connect(
             lambda new_mode: self.handle_storage_backend_change(
                 settings_dialog, new_mode))
         settings_dialog.database_changed_requested.connect(
             self.on_database_changed)
         settings_dialog.exec()
+
+    @Slot()
+    def refresh_image_list_resolution_badge_style(self):
+        self.image_list.list_view.refresh_resolution_badge_style()
 
     @Slot(object, str)
     def handle_storage_backend_change(self, settings_dialog, new_mode: str):

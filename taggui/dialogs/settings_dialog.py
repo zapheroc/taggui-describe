@@ -19,6 +19,9 @@ class SettingsDialog(QDialog):
     # Emitted when the grid page/count overlay appearance settings change so
     # an open grid preview can re-render immediately.
     variant_grid_overlay_settings_changed = Signal()
+    # Emitted when the Images pane resolution-badge settings change so the
+    # image list can repaint immediately.
+    image_list_resolution_badge_settings_changed = Signal()
     # Emitted when the tags/descriptions storage backend changes. Carries the
     # new backend ('sqlite' or 'text'). The change is not persisted until the
     # main window has confirmed (or migrated) it, so the combo is plain and
@@ -39,6 +42,14 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(20)
 
+        # Kept as variables (unlike the other row labels) so that the
+        # resolution-badge appearance controls and their labels can be
+        # greyed out together when the badge is switched off.
+        resolution_badge_font_size_label = QLabel(
+            'Resolution badge text size (pt)')
+        resolution_badge_transparency_label = QLabel(
+            'Resolution badge background transparency (%)')
+
         grid_layout = QGridLayout()
         grid_layout.addWidget(QLabel('Font size (pt)'), 0, 0,
                               Qt.AlignmentFlag.AlignRight)
@@ -46,13 +57,19 @@ class SettingsDialog(QDialog):
                               Qt.AlignmentFlag.AlignRight)
         grid_layout.addWidget(QLabel('Image width in image list (px)'), 2, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Tag separator (\\n for newline)'), 3, 0,
+        grid_layout.addWidget(QLabel('Show resolution badge'), 3, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Insert space after tag separator'), 4, 0,
+        grid_layout.addWidget(resolution_badge_font_size_label, 4, 0,
+                              Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(resolution_badge_transparency_label, 5, 0,
+                              Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(QLabel('Tag separator (\\n for newline)'), 6, 0,
+                              Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(QLabel('Insert space after tag separator'), 7, 0,
                               Qt.AlignmentFlag.AlignRight)
         grid_layout.addWidget(QLabel('Show tag autocomplete suggestions'),
-                              5, 0, Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Auto-captioning models directory'), 6, 0,
+                              8, 0, Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(QLabel('Auto-captioning models directory'), 9, 0,
                               Qt.AlignmentFlag.AlignRight)
 
         font_size_spin_box = SettingsSpinBox(
@@ -66,6 +83,41 @@ class SettingsDialog(QDialog):
             minimum=16, maximum=9999)
         image_list_image_width_spin_box.valueChanged.connect(
             self.show_restart_warning)
+        # The resolution badge is applied live (no restart), so its controls
+        # emit the change signal instead of the restart warning.
+        show_resolution_badge_check_box = SettingsBigCheckBox(
+            key='image_list_show_resolution_badge',
+            default=DEFAULT_SETTINGS['image_list_show_resolution_badge'])
+        resolution_badge_font_size_spin_box = SettingsSpinBox(
+            key='image_list_resolution_badge_font_size',
+            default=DEFAULT_SETTINGS['image_list_resolution_badge_font_size'],
+            minimum=1, maximum=99)
+        resolution_badge_transparency_spin_box = SettingsSpinBox(
+            key='image_list_resolution_badge_transparency',
+            default=DEFAULT_SETTINGS[
+                'image_list_resolution_badge_transparency'],
+            minimum=0, maximum=100)
+        resolution_badge_font_size_spin_box.valueChanged.connect(
+            lambda _:
+            self.image_list_resolution_badge_settings_changed.emit())
+        resolution_badge_transparency_spin_box.valueChanged.connect(
+            lambda _:
+            self.image_list_resolution_badge_settings_changed.emit())
+
+        def update_badge_sub_settings_enabled(checked: bool):
+            # Grey out the badge appearance controls when the badge is off.
+            resolution_badge_font_size_spin_box.setEnabled(checked)
+            resolution_badge_transparency_spin_box.setEnabled(checked)
+            resolution_badge_font_size_label.setEnabled(checked)
+            resolution_badge_transparency_label.setEnabled(checked)
+
+        update_badge_sub_settings_enabled(
+            show_resolution_badge_check_box.isChecked())
+        show_resolution_badge_check_box.stateChanged.connect(
+            lambda _: (
+                update_badge_sub_settings_enabled(
+                    show_resolution_badge_check_box.isChecked()),
+                self.image_list_resolution_badge_settings_changed.emit()))
         self.insert_space_after_tag_separator_check_box = SettingsBigCheckBox(
             key='insert_space_after_tag_separator',
             default=DEFAULT_SETTINGS['insert_space_after_tag_separator'])
@@ -219,71 +271,77 @@ class SettingsDialog(QDialog):
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(image_list_image_width_spin_box, 2, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(tag_separator_line_edit, 3, 1,
+        grid_layout.addWidget(show_resolution_badge_check_box, 3, 1,
+                              Qt.AlignmentFlag.AlignLeft)
+        grid_layout.addWidget(resolution_badge_font_size_spin_box, 4, 1,
+                              Qt.AlignmentFlag.AlignLeft)
+        grid_layout.addWidget(resolution_badge_transparency_spin_box, 5, 1,
+                              Qt.AlignmentFlag.AlignLeft)
+        grid_layout.addWidget(tag_separator_line_edit, 6, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(self.insert_space_after_tag_separator_check_box,
-                              4, 1, Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(autocomplete_tags_check_box, 5, 1,
+                              7, 1, Qt.AlignmentFlag.AlignLeft)
+        grid_layout.addWidget(autocomplete_tags_check_box, 8, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(self.models_directory_line_edit, 6, 1,
+        grid_layout.addWidget(self.models_directory_line_edit, 9, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(models_directory_button, 7, 1,
+        grid_layout.addWidget(models_directory_button, 10, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Max image preview zoom (x)'), 8, 0,
+        grid_layout.addWidget(QLabel('Max image preview zoom (x)'), 11, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(max_image_preview_zoom_spin_box, 8, 1,
+        grid_layout.addWidget(max_image_preview_zoom_spin_box, 11, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Auto-focus Add Tag box when typing in Images pane'), 9, 0,
+            QLabel('Auto-focus Add Tag box when typing in Images pane'), 12, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(type_to_add_tag_check_box, 9, 1,
+        grid_layout.addWidget(type_to_add_tag_check_box, 12, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
             QLabel('Group tags & show grid when multiple images are selected'),
-            10, 0, Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(variant_grid_view_check_box, 10, 1,
+            13, 0, Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(variant_grid_view_check_box, 13, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Max grid cells for multi-image preview'), 11, 0,
+            QLabel('Max grid cells for multi-image preview'), 14, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(variant_grid_cell_cap_spin_box, 11, 1,
+        grid_layout.addWidget(variant_grid_cell_cap_spin_box, 14, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Show grid page/count overlay'), 12, 0,
+        grid_layout.addWidget(QLabel('Show grid page/count overlay'), 15, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(show_grid_overlay_check_box, 12, 1,
+        grid_layout.addWidget(show_grid_overlay_check_box, 15, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(grid_overlay_font_size_label, 13, 0,
+        grid_layout.addWidget(grid_overlay_font_size_label, 16, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(grid_overlay_font_size_spin_box, 13, 1,
+        grid_layout.addWidget(grid_overlay_font_size_spin_box, 16, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(grid_overlay_transparency_label, 14, 0,
+        grid_layout.addWidget(grid_overlay_transparency_label, 17, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(grid_overlay_transparency_spin_box, 14, 1,
+        grid_layout.addWidget(grid_overlay_transparency_spin_box, 17, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Tags and descriptions storage'), 15, 0,
+            QLabel('Tags and descriptions storage'), 18, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.storage_backend_combo, 15, 1,
+        grid_layout.addWidget(self.storage_backend_combo, 18, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Database location'), 16, 0,
+        grid_layout.addWidget(QLabel('Database location'), 19, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.database_location_line_edit, 16, 1,
+        grid_layout.addWidget(self.database_location_line_edit, 19, 1,
                               Qt.AlignmentFlag.AlignLeft)
         location_buttons = QHBoxLayout()
         location_buttons.setSpacing(8)
         location_buttons.addWidget(self.database_location_button)
         location_buttons.addWidget(self.database_default_button)
         location_buttons.addStretch()
-        grid_layout.addLayout(location_buttons, 17, 1,
+        grid_layout.addLayout(location_buttons, 20, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(clear_database_button, 18, 1,
+        grid_layout.addWidget(clear_database_button, 21, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Thumbnail cache max size (MB)'), 19, 0,
+            QLabel('Thumbnail cache max size (MB)'), 22, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(thumbnail_cache_max_size_spin_box, 19, 1,
+        grid_layout.addWidget(thumbnail_cache_max_size_spin_box, 22, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(clear_thumbnail_cache_button, 20, 1,
+        grid_layout.addWidget(clear_thumbnail_cache_button, 23, 1,
                               Qt.AlignmentFlag.AlignLeft)
         layout.addLayout(grid_layout)
 
