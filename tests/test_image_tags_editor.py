@@ -455,6 +455,75 @@ def test_typing_in_tag_list_redirects_to_box(load_window_images, qtbot):
     assert tag_list.hasFocus()
 
 
+# --- Grouped tag list keyboard paths -----------------------------------------------
+
+def _load_two_tagged_images(load_window_images):
+    """Two images with distinct tags (assigned directly, no save: the grouped
+    panel reads the tags straight off the Image objects).
+
+    Grouped rows: alpha 1/2, bravo 2/2, charlie 1/2.
+    """
+    window = _load_two_images(load_window_images)
+    window.image_list_model.images[0].tags = ['alpha', 'bravo']
+    window.image_list_model.images[1].tags = ['bravo', 'charlie']
+    return window
+
+
+def test_group_mode_typing_with_selection_type_aheads(load_window_images,
+                                                      qtbot):
+    window = _load_two_tagged_images(load_window_images)
+    model = window.image_list_model
+    editor = window.image_tags_editor
+    box = editor.tag_input_box
+    editor.enter_group_mode([model.index(0), model.index(1)], model.index(0))
+    tag_list = editor.group_tags_panel.tag_list
+    tag_list.setFocus()
+    # "bravo" (row 1) is selected; typing "c" must NOT start a new tag in the
+    # Add Tag box: it is a type-ahead that selects "charlie", matching the
+    # single-image tag list.
+    tag_list.selectionModel().select(
+        editor.group_tags_panel._model.index(1, 0),
+        QItemSelectionModel.SelectionFlag.ClearAndSelect)
+    qtbot.keyClick(tag_list, 'c')
+    assert not box.hasFocus()
+    assert box.text() == ''
+    assert [index.data(Qt.ItemDataRole.DisplayRole)
+            for index in tag_list.selectedIndexes()] == ['charlie']
+
+
+def test_group_mode_typing_without_selection_redirects_to_box(load_window_images,
+                                                              qtbot):
+    window = _load_two_tagged_images(load_window_images)
+    model = window.image_list_model
+    editor = window.image_tags_editor
+    box = editor.tag_input_box
+    editor.enter_group_mode([model.index(0), model.index(1)], model.index(0))
+    tag_list = editor.group_tags_panel.tag_list
+    tag_list.setFocus()
+    tag_list.selectionModel().clearSelection()
+    # Nothing is selected: typing still starts a new tag in the Add Tag box
+    # (the pre-existing behavior, kept for parity with the single-image list,
+    # which also redirects only when no tag is selected).
+    qtbot.keyClick(tag_list, 'x')
+    assert box.hasFocus()
+    assert box.text() == 'x'
+
+
+def test_group_mode_typing_on_scope_button_redirects_to_box(load_window_images,
+                                                            qtbot):
+    window = _load_two_images(load_window_images)
+    model = window.image_list_model
+    editor = window.image_tags_editor
+    box = editor.tag_input_box
+    editor.enter_group_mode([model.index(0), model.index(1)], model.index(0))
+    # The other grouped controls have no type-ahead: typing there still starts
+    # a new tag in the Add Tag box.
+    editor.scope_button.setFocus()
+    qtbot.keyClick(editor.scope_button, 'x')
+    assert box.hasFocus()
+    assert box.text() == 'x'
+
+
 def test_down_at_edge_cycles_selected_images(load_window_images, qtbot):
     window = _load_two_images(load_window_images)
     model = window.image_list_model
