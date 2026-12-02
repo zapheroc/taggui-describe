@@ -21,9 +21,13 @@ def make_captioner_form(qapp):
     """Build `CaptionSettingsForm`s (the Auto-Captioner's settings form).
 
     Teardown destroys each (unparented) widget tree on the GUI thread via
-    `deleteLater` + `processEvents` — the form's slot connections form a
-    Python reference cycle, so the trees must not be left to the cyclic GC
-    (which could collect their C++ objects mid event loop in a later test).
+    `deleteLater` plus an *explicit* delivery of the deferred-delete event
+    (`processEvents()` never dispatches it in this PySide6 build) — the
+    form's slot connections form a Python reference cycle, so the trees
+    must not be left to the cyclic GC, which can run on a QThreadPool
+    worker thread, where `~QObject` takes Qt's connection lock while
+    shiboken re-ensures the GIL: an ABBA deadlock with the next test's
+    `QObject::connect`.
     """
     created = []
 
@@ -35,7 +39,8 @@ def make_captioner_form(qapp):
     yield _make
     for form in created:
         form.deleteLater()
-    QCoreApplication.processEvents()
+        QCoreApplication.instance().sendPostedEvents(
+            form, QEvent.Type.DeferredDelete)
 
 
 def _reference_height(line_count: int) -> int:

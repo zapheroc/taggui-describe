@@ -199,8 +199,18 @@ def make_image_list_model(qapp):
 
     The models are tracked and their background thread pools are shut down
     (bounded, via the app's own exit path) when the test ends, so no worker
-    thread outlives the test.
+    thread outlives the test. The C++ objects are then destroyed on this
+    (GUI) thread via the deferred delete, delivered explicitly —
+    `processEvents()` never dispatches it in this PySide6 build: without
+    this the model (a parentless QAbstractListModel; its three
+    QThreadPools are C++ children of it) would die in the cyclic GC, which
+    can run on a QThreadPool worker thread, where `~QObject` takes Qt's
+    connection lock while shiboken re-ensures the GIL: an ABBA deadlock
+    with the next test's `QObject::connect` (the `make_dialog` fixture in
+    `test_find_duplicates_dialog.py` documents the full mechanism).
     """
+    from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
+
     from models.image_list_model import ImageListModel
     from utils.settings import DEFAULT_SETTINGS, get_settings, get_tag_separator
 
@@ -221,6 +231,13 @@ def make_image_list_model(qapp):
     yield _make
     for model in created:
         model.wait_for_pending_work()
+        # The global pool runs the tag-name queries and the thumbnail-
+        # cache eviction, whose tasks reference the model: no worker may
+        # be inside a model task when the C++ object dies.
+        QThreadPool.globalInstance().waitForDone(10_000)
+        model.deleteLater()
+        QCoreApplication.instance().sendPostedEvents(
+            model, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture
@@ -274,11 +291,17 @@ def main_window(qapp):
     model's own pools (directory load, thumbnails, saves) and the global
     pool (the tag-name query and the thumbnail-cache eviction task run
     there) so no worker outlives the window, dispatch the still-queued
-    worker events *while the window is alive*, then destroy the C++ object
-    via the deferred delete on this (GUI) thread, outside any running
-    event loop.
+    worker events *while the window is alive*, then destroy the C++
+    objects via the deferred delete on this (GUI) thread — the window's
+    parentless models and a running refresh scanner first (they are not
+    C++ children of the window, so destroying it would leave them alive
+    for the cyclic GC, which can run on a worker thread and deadlock —
+    `~QObject` takes Qt's connection lock while shiboken re-ensures the
+    GIL, against the next test's `QObject::connect`), then the window
+    itself. `processEvents()` never dispatches the deferred-delete event
+    in this PySide6 build, so the final delivery is explicit.
     """
-    from PySide6.QtCore import QCoreApplication, QThreadPool
+    from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
 
     from widgets.main_window import MainWindow
 
@@ -290,8 +313,22 @@ def main_window(qapp):
     window.image_list_model.wait_for_pending_work()
     QThreadPool.globalInstance().waitForDone(10_000)
     QCoreApplication.processEvents()
+    # The models are parentless QObjects owned by the window's wrapper
+    # (not C++ children of it), and so is a running refresh scanner:
+    # destroy them before the window, so their C++ objects die on this
+    # (GUI) thread now instead of in the cyclic GC (see the docstring).
+    to_delete = [window.image_list_model, window.proxy_image_list_model,
+                 window.tag_counter_model, window.tag_suggestion_model,
+                 window.image_tag_list_model]
+    if window._refresh_scanner is not None:
+        to_delete.append(window._refresh_scanner)
+    for obj in to_delete:
+        obj.deleteLater()
+        QCoreApplication.instance().sendPostedEvents(
+            obj, QEvent.Type.DeferredDelete)
     window.deleteLater()
-    QCoreApplication.processEvents()
+    QCoreApplication.instance().sendPostedEvents(
+        window, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture

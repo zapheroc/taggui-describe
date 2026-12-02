@@ -22,11 +22,16 @@ The real pHash scan (which decodes the images and pulls in `imagehash` /
 `scipy`) is marked `slow`: it is excluded from the default run.
 
 The dialog sets `WA_DeleteOnClose`, and its `reload_callback` (recorded in
-`dialog._reloads`) closes over the dialog. The `make_dialog` fixture breaks
-that reference cycle and destroys the C++ object via a deferred delete on
-teardown: left to the cyclic GC, the parentless C++ object would die at an
-arbitrary moment — possibly inside a later test's nested event loop,
-re-entrantly mid event dispatch (a segfault).
+`dialog._reloads`) closes over the dialog — as do the group cards and
+groups — so the wrapper is a reference cycle only the cyclic GC can free.
+The `make_dialog` fixture therefore destroys the C++ object on teardown,
+via the deferred-delete event delivered *explicitly* on the GUI thread
+(`processEvents()` never dispatches that event in this PySide6 build):
+left to the GC, the parentless C++ object — and every C++ child of it —
+would be destroyed by whichever thread the GC happens to run on, usually a
+QThreadPool worker, where `~QObject` takes Qt's connection lock while
+shiboken re-ensures the GIL: an ABBA deadlock with the next test's
+`QObject::connect` (held GIL, wanting the same lock).
 """
 import os
 import time
@@ -34,7 +39,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image as PilImage
-from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QRadioButton
 
@@ -79,21 +84,39 @@ def make_dialog():
     yield _make
 
     for dialog in created:
+        # A scan may still be running (its worker on the global pool):
+        # cancel it and wait, so the scanner's C++ object is not destroyed
+        # while a pool thread is still inside its `run()`.
         if dialog._scanner is not None:
             dialog._scanner.cancel()
             QThreadPool.globalInstance().waitForDone(30_000)
-        # The `reload_callback` lambda closes over `dialog`, so
-        # dialog -> callback -> dialog is a reference cycle: without this,
-        # the wrapper (and the parentless C++ object it owns) would die in
-        # the cyclic GC at an arbitrary moment — possibly inside a later
-        # test's nested event loop, deleting the widget tree re-entrantly
-        # mid event dispatch and crashing the app. Break the cycle here,
-        # and let the C++ object die via the deferred-delete event (the
-        # same path `WA_DeleteOnClose` uses), dispatched now on the GUI
-        # thread outside any running event loop.
+        # The C++ dialog must die *now*, on this (GUI) thread, via the
+        # deferred-delete event (the same path `WA_DeleteOnClose` uses).
+        # The wrapper is a reference cycle (the `reload_callback` lambda
+        # closes over the dialog, and the group cards/groups do too), so
+        # without this the C++ object — and every C++ child of it — would
+        # survive the teardown and die in the cyclic GC, which can run on a
+        # QThreadPool worker thread: there `~QObject` takes Qt's
+        # connection lock while shiboken re-ensures the GIL, an ABBA
+        # deadlock with the next test's `QObject::connect` (held GIL,
+        # wanting the same lock). On the GIL-holding GUI thread the
+        # re-ensure is a no-op. Note that `processEvents()` alone never
+        # dispatches the deferred-delete event in this PySide6 build — it
+        # has to be delivered explicitly. The wrappers the GC later frees
+        # are zombies (their C++ objects are already dead), so their
+        # deallocation touches no Qt locks.
         dialog.reload_callback = lambda: None
+        # The scanner is a parentless QObject held only by
+        # `dialog._scanner` (it left the pool's registry when it
+        # finished): destroy it the same way, before the dialog.
+        if dialog._scanner is not None:
+            dialog._scanner.deleteLater()
+            QCoreApplication.instance().sendPostedEvents(
+                dialog._scanner, QEvent.Type.DeferredDelete)
+            dialog._scanner = None
         dialog.deleteLater()
-        QApplication.processEvents()
+        QCoreApplication.instance().sendPostedEvents(
+            dialog, QEvent.Type.DeferredDelete)
 
 
 def _wait_for_scanner(dialog, timeout: float = 120.0):
