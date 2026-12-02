@@ -880,6 +880,16 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   (`'Duplicates'` / `'Near Duplicates'`), `similarity_phash_max_distance`
   (6), `similarity_match_mirrored` (False), `similarity_show_ignored`
   (True) — see "Find Duplicates dialog".
+- Resolution badge (fork): `image_list_show_resolution_badge` (True),
+  `image_list_resolution_badge_font_size` (10) and
+  `image_list_resolution_badge_transparency` (55) control the 'WxH'
+  overlay painted on the bottom-left corner of each thumbnail in the
+  Images pane (`ImageListItemDelegate` in `widgets/image_list.py`). Unlike
+  the image width, they are applied **live** from the Settings dialog:
+  the dialog emits `image_list_resolution_badge_settings_changed`, which
+  `MainWindow.refresh_image_list_resolution_badge_style` routes to
+  `ImageListView.refresh_resolution_badge_style` (delegate update +
+  viewport repaint) — the same mechanism as the grid page/count overlay.
 - Settings that require a restart (font size, tag separator, image width, file
   formats, autocomplete, models directory) show a warning in the Settings
   dialog; new restart-required settings should too.
