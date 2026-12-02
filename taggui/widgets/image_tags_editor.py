@@ -1057,6 +1057,10 @@ class ImageTagsEditor(QDockWidget):
         cycling between the selected images, and typing a printable character
         would be swallowed by that control instead of starting a new tag in
         the Add Tag box (as it does from the Images pane).
+
+        Typing in the grouped tag list with a tag selected is not redirected:
+        the key reaches the list and does its default type-ahead (finding a
+        tag to remove), exactly like the single-image tag list.
         """
         if self._group_mode and event.type() == QEvent.Type.KeyPress:
             key = event.key()
@@ -1076,9 +1080,18 @@ class ImageTagsEditor(QDockWidget):
                         direction):
                     return True
             elif watched is not self.tag_input_box:
-                # Typing a tag character on any grouped-view control jumps to
+                # Typing a tag character on a grouped-view control jumps to
                 # the Add Tag box, mirroring the behavior in the Images pane.
-                if _should_redirect_typing_to_tag_input(event):
+                # Exception (parity with the single-image tag list): in the
+                # grouped tag list itself, typing with a tag selected is a
+                # type-ahead through the tags (the default QListView behavior)
+                # so the user can find a tag to remove: the key is let
+                # through to the list instead of starting a new tag.
+                group_list_type_ahead = (
+                    watched is self.group_tags_panel.tag_list
+                    and self.group_tags_panel.tag_list.selectedIndexes())
+                if (not group_list_type_ahead
+                        and _should_redirect_typing_to_tag_input(event)):
                     self.raise_()
                     panel = self.group_tags_panel
                     if watched is panel.tag_list:

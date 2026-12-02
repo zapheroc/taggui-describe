@@ -218,6 +218,12 @@ class _TagListView(QListView):
     Down shortcuts (go_to_previous_image / go_to_next_image), so this list
     only consumes those key events to stop the default navigation from also
     running.
+
+    Typing a printable character with a tag selected does the default QListView
+    type-ahead (finding a tag to remove), matching the single-image Image Tags
+    list; the owning editor's event filter only redirects typing to the Add
+    Tag box when no tag is selected (and when it is on the other grouped
+    controls).
     """
 
     delete_requested = Signal()
