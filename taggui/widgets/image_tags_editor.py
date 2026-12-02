@@ -8,11 +8,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCompleter,
                                QDockWidget, QHBoxLayout, QLabel, QLineEdit,
                                QListView, QMessageBox, QPushButton, QSplitter,
                                QTextEdit, QVBoxLayout, QWidget)
-from transformers import PreTrainedTokenizerBase
+from utils.clip_tokenizer import ClipTokenizer
 
 from models.image_list_model import ImageListModel
 from models.proxy_image_list_model import ProxyImageListModel
-from models.tag_counter_model import TagCounterModel
+from models.tag_suggestion_model import TagSuggestionModel
 from utils.image import Image
 from utils.settings import (DEFAULT_SETTINGS, get_settings,
                             get_tag_separator)
@@ -57,8 +57,8 @@ class TagInputBox(QLineEdit):
     tags_addition_requested = Signal(list, list)
 
     def __init__(self, image_tag_list_model: QStringListModel,
-                 tag_counter_model: TagCounterModel, image_list: ImageList,
-                 tag_separator: str):
+                 tag_suggestion_model: TagSuggestionModel,
+                 image_list: ImageList, tag_separator: str):
         super().__init__()
         self.image_tag_list_model = image_tag_list_model
         self.image_list = image_list
@@ -71,7 +71,7 @@ class TagInputBox(QLineEdit):
             'autocomplete_tags',
             defaultValue=DEFAULT_SETTINGS['autocomplete_tags'], type=bool)
         if autocomplete_tags:
-            self.completer = QCompleter(tag_counter_model)
+            self.completer = QCompleter(tag_suggestion_model)
             self.setCompleter(self.completer)
 
             def add_completed_tag(text: str):
@@ -500,9 +500,9 @@ class ImageTagsEditor(QDockWidget):
                                    if ref is not None]
 
     def __init__(self, proxy_image_list_model: ProxyImageListModel,
-                 tag_counter_model: TagCounterModel,
+                 tag_suggestion_model: TagSuggestionModel,
                  image_tag_list_model: QStringListModel, image_list: ImageList,
-                 tokenizer: PreTrainedTokenizerBase, tag_separator: str):
+                 tokenizer: ClipTokenizer, tag_separator: str):
         super().__init__()
         self.image_list_model: ImageListModel = \
             proxy_image_list_model.sourceModel()
@@ -519,7 +519,7 @@ class ImageTagsEditor(QDockWidget):
         self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea
                              | Qt.DockWidgetArea.RightDockWidgetArea)
         self.tag_input_box = TagInputBox(self.image_tag_list_model,
-                                         tag_counter_model, image_list,
+                                         tag_suggestion_model, image_list,
                                          tag_separator)
         # Grouped-view scope toggle: when checked, the Add Tag box adds only
         # to the current (highlighted) image; unchecked adds to all selected.
@@ -643,6 +643,19 @@ class ImageTagsEditor(QDockWidget):
                              self.tag_input_box):
             group_widget.installEventFilter(self)
 
+    def set_editing_enabled(self, enabled: bool):
+        """
+        Enable or disable every editing affordance of this pane. Used while
+        a directory load is in flight, when the rows are still placeholders
+        (the images' tags and descriptions are not loaded yet), so an edit
+        could not target a valid state. The model's own guards are the
+        backstop.
+        """
+        self.tag_input_box.setEnabled(enabled)
+        self.image_tags_list.setEnabled(enabled)
+        self.description_editor.setEnabled(enabled)
+        self.group_tags_panel.setEnabled(enabled)
+
     @Slot()
     def count_tokens(self):
         caption = self.tag_separator.join(
@@ -699,9 +712,13 @@ class ImageTagsEditor(QDockWidget):
         # On image load save the image reference for later use
         self.image: Image = self.proxy_image_list_model.data(
             proxy_image_index, Qt.ItemDataRole.UserRole)
-        # The image is None when the index is invalid (for example, when the
-        # model is reset while a directory is loading).
+        # The image is None when the index is invalid or out of range (for
+        # example, when the model is reset while a directory is loading).
+        # Drop the stale image index too, so a later `dataChanged` (which
+        # compares against `self.image_index.row()`) does not treat a row
+        # that no longer exists as the current image.
         if self.image is None:
+            self.image_index = None
             return
         self.set_image_tags()
         self.set_image_description()
@@ -732,6 +749,14 @@ class ImageTagsEditor(QDockWidget):
         if self.image is None:
             return
         current_description = self.description_editor.toPlainText()
+        # Populate the editor programmatically (e.g. loading a different image,
+        # or a storage-mode switch followed by a directory reload) sets the text
+        # to exactly the image's current description. Do not treat that as an
+        # edit and schedule a save; only react when the text actually differs
+        # from the image's description. This mirrors the equality guard in
+        # MainWindow.update_image_tags for the tag list.
+        if current_description == self.image.description:
+            return
         self.image.description = current_description
         self.description_save_timer.start()
 
@@ -1032,6 +1057,10 @@ class ImageTagsEditor(QDockWidget):
         cycling between the selected images, and typing a printable character
         would be swallowed by that control instead of starting a new tag in
         the Add Tag box (as it does from the Images pane).
+
+        Typing in the grouped tag list with a tag selected is not redirected:
+        the key reaches the list and does its default type-ahead (finding a
+        tag to remove), exactly like the single-image tag list.
         """
         if self._group_mode and event.type() == QEvent.Type.KeyPress:
             key = event.key()
@@ -1051,9 +1080,18 @@ class ImageTagsEditor(QDockWidget):
                         direction):
                     return True
             elif watched is not self.tag_input_box:
-                # Typing a tag character on any grouped-view control jumps to
+                # Typing a tag character on a grouped-view control jumps to
                 # the Add Tag box, mirroring the behavior in the Images pane.
-                if _should_redirect_typing_to_tag_input(event):
+                # Exception (parity with the single-image tag list): in the
+                # grouped tag list itself, typing with a tag selected is a
+                # type-ahead through the tags (the default QListView behavior)
+                # so the user can find a tag to remove: the key is let
+                # through to the list instead of starting a new tag.
+                group_list_type_ahead = (
+                    watched is self.group_tags_panel.tag_list
+                    and self.group_tags_panel.tag_list.selectedIndexes())
+                if (not group_list_type_ahead
+                        and _should_redirect_typing_to_tag_input(event)):
                     self.raise_()
                     panel = self.group_tags_panel
                     if watched is panel.tag_list:
