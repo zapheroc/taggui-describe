@@ -12,7 +12,7 @@ class SettingGroup(Enum):
     CAPTION_START = ("Start caption with", False)
     DEVICE = ("Device", False)
     LOAD_IN_4_BIT = ("Load in 4-bit (requires bitsandbytes)", False)
-    REMOVE_TAG_SEPARATORS = ("Remove tag separators in captions", False)
+    REMOVE_TAG_SEPARATORS = ("Remove tag separators in csptions", False)
     DISCOURAGED_WORDS = ("Discourage from caption", True)
     FORCED_WORDS = ("Include in caption", True)
     SEED = ("Seed", True)

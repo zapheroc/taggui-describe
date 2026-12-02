@@ -269,6 +269,15 @@ class CaptionSettingsForm(QVBoxLayout):
         self.toggle_advanced_settings_button = QPushButton(
             'Show Advanced Settings')
         self.toggle_advanced_settings_button.setCheckable(True)
+        # Like the form labels above, this button must not pin the form's
+        # minimum width, or the scroll area's horizontal scrollbar reappears
+        # at the dock's narrowest widths. `QPushButton` cannot word-wrap (nor
+        # can `QToolButton` in this Qt), so instead let the button shrink
+        # below its text width: the dock itself cannot get narrower than the
+        # "Start Auto-Captioning" button row below the scroll area, and that
+        # row is wider than this button's text, so the text always fits in
+        # practice — the reduced minimum only affects the layout math.
+        self.toggle_advanced_settings_button.setMinimumWidth(100)
         self.toggle_advanced_settings_button.clicked.connect(
             self.toggle_advanced_settings)
         self.addWidget(self.toggle_advanced_settings_button)
@@ -277,6 +286,13 @@ class CaptionSettingsForm(QVBoxLayout):
         # Advanced settings
         # ------------------------------------------------------------------
         self.advanced_settings_form = QFormLayout()
+        # Like the basic form above, let rows wrap the field under the
+        # label in a narrow dock. Without this the form's minimum width is
+        # the widest label plus the widest field (the Seed row's
+        # 10-digit spin box pins it), so the scroll area's horizontal
+        # scrollbar appears at the dock's narrowest widths.
+        self.advanced_settings_form.setRowWrapPolicy(
+            QFormLayout.RowWrapPolicy.WrapAllRows)
         self.advanced_settings_form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft)
         self.advanced_settings_form.setFieldGrowthPolicy(
@@ -420,11 +436,29 @@ class CaptionSettingsForm(QVBoxLayout):
         self.show_settings_for_model(self.model_combo_box.currentText())
 
     @staticmethod
+    def _form_label(label_text: str) -> QLabel:
+        """A word-wrapping form label.
+
+        A plain label's minimum width is its full text width, so the
+        longest label pins the whole form's minimum width and the dock's
+        scroll area shows a horizontal scrollbar as soon as the dock is
+        narrower than that — long before the dock itself stops shrinking.
+        A wrapping label's minimum width is its longest word, so a narrow
+        dock reflows the labels onto multiple lines instead (the form's
+        minimum width is then just the longest word plus the field's
+        minimum), and the labels render on one line whenever there is
+        room, exactly like before.
+        """
+        label = QLabel(label_text)
+        label.setWordWrap(True)
+        return label
+
+    @staticmethod
     def _position_label(label_text: str, field: QWidget, label_position: LabelPosition = LabelPosition.BESIDE) -> QWidget:
         """Stack a label besides its field inside a single widget so it can be
         added to a QFormLayout as one spanning row (label-above layout), regardless
         of the form's row-wrap policy."""
-        label = QLabel(label_text)
+        label = CaptionSettingsForm._form_label(label_text)
         if label_position is LabelPosition.ABOVE:
             layout = QVBoxLayout()
             layout.setContentsMargins(0, 0, 0, 0)
@@ -455,7 +489,7 @@ class CaptionSettingsForm(QVBoxLayout):
             if label is None:
                 sub_form.addRow(field)
             else:
-                sub_form.addRow(label, field)
+                sub_form.addRow(self._form_label(label), field)
         container = QWidget()
         container.setLayout(sub_form)
         self._register(self.basic_settings_form, container, group,
@@ -480,7 +514,7 @@ class CaptionSettingsForm(QVBoxLayout):
             form.addRow(field)
             registered_field = field
         else:
-            form.addRow(label, field)
+            form.addRow(self._form_label(label), field)
             registered_field = field
         self.registered_rows.append(
             (form, registered_field, group, is_advanced))
