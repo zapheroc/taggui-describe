@@ -269,7 +269,7 @@ def test_update_tag_suggestions_local_only_for_text_backend(main_window):
 
 
 def test_update_tag_suggestions_starts_one_task_on_cache_miss(
-        main_window, qtbot, monkeypatch):
+        main_window, monkeypatch):
     """Database mode, cache empty: the names are filled by a worker thread
     (a second query for the same generation is not started), the loaded
     images' tags are offered in the meantime, and the result is merged when
@@ -305,12 +305,19 @@ def test_update_tag_suggestions_starts_one_task_on_cache_miss(
     assert len(created) == 1
     assert main_window._cached_database_tag_names is None
 
-    # The worker reports the names; they are cached and merged in.
+    # The worker reports the names; they are cached and merged in. The
+    # worker may have already emitted (the patched lookup is instant and no
+    # event loop has run since the task started), so wait on the effect,
+    # not on the signal: a `waitSignal` connected after the emission would
+    # time out, and a discarded blocker leaves its `_quit_loop_by_signal`
+    # slot queued behind the test -> segfault in a later test once the
+    # sender (and the blocker with it) is collected.
     task = created[0]
-    qtbot.waitSignal(task.names_ready, timeout=30_000)
     # The slot that caches the names runs on the GUI thread, queued after
     # the worker's emission: let it run before asserting.
-    _process_until(lambda: main_window._cached_database_tag_names is not None)
+    _process_until(
+        lambda: main_window._cached_database_tag_names is not None,
+        timeout=30.0)
     assert main_window._cached_database_tag_names == ['alpha', 'beta']
     assert main_window._tag_names_inflight_generation is None
     assert main_window.tag_suggestion_model.suggestions == [

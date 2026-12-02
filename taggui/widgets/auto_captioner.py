@@ -3,10 +3,11 @@ import importlib.util
 from pathlib import Path
 from enum import StrEnum
 
-from PySide6.QtCore import (QModelIndex, QObject, QRunnable, QSize, Qt,
-                            QThreadPool, Signal, Slot)
-from PySide6.QtGui import (QFontMetrics, QIcon, QPainter, QPainterPath,
-                           QPalette, QPixmap, QTextCursor)
+from PySide6.QtCore import (QModelIndex, QObject, QRunnable, QSettings,
+                            QSize, Qt, QThreadPool, Signal, Slot)
+from PySide6.QtGui import (QFontMetrics, QIcon, QMouseEvent, QPainter,
+                           QPainterPath, QPalette, QPaintEvent, QPen,
+                           QPixmap, QTextCursor)
 from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFormLayout,
                                QFrame, QHBoxLayout, QLabel, QMessageBox,
                                QPlainTextEdit, QProgressBar, QScrollArea,
@@ -32,6 +33,13 @@ from auto_captioning.settings_group import SettingGroup
 
 BITSANDBYTES_AVAILABLE = importlib.util.find_spec('bitsandbytes') is not None
 
+# The prompt box's default and minimum heights, in text lines. The grip strip
+# under the box is dragged up/down to resize it to whatever height the user
+# wants (the saved height is in pixels; the line count only sets the
+# default/minimum, so it adapts to the user's font size).
+PROMPT_DEFAULT_LINES = 4
+PROMPT_MIN_LINES = 2
+
 
 def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
     """
@@ -46,6 +54,79 @@ def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
                  + document.documentMargin() * 2
                  + text_edit.frameWidth() * 2)
     text_edit.setFixedHeight(height)
+
+
+class PromptResizeGrip(QFrame):
+    """The thin full-width strip under the prompt box.
+
+    Dragged up/down to resize the prompt box to any height (clamped to
+    `PROMPT_MIN_LINES` lines); the height is persisted when the drag ends,
+    so the box reopens in the size the user left it in.
+    """
+
+    def __init__(self, text_edit: QPlainTextEdit, settings: QSettings,
+                 parent: QWidget | None = None):
+        super().__init__(parent)
+        self.text_edit = text_edit
+        self.settings = settings
+        self.setFixedHeight(8)
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.setToolTip('Drag up or down to resize the prompt box. '
+                        'The box remembers its height.')
+        # The drag floor, in pixels (calibrated from a line count so it
+        # adapts to the user's font size).
+        set_text_edit_height(self.text_edit, PROMPT_MIN_LINES)
+        self._min_height = self.text_edit.minimumHeight()
+        # The saved height (in pixels) wins over the default; a missing or
+        # non-positive value falls back to the default line count.
+        saved = self.settings.value('prompt_box_height', type=int)
+        if saved is None or saved <= 0:
+            set_text_edit_height(self.text_edit, PROMPT_DEFAULT_LINES)
+        else:
+            self._apply_height(saved)
+        self._drag_start_global_y: int | None = None
+        self._drag_start_height: int | None = None
+
+    def _apply_height(self, height: int):
+        self.text_edit.setFixedHeight(max(height, self._min_height))
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            # Track the drag in *global* coordinates: as the box grows, this
+            # widget moves down with it, so widget-relative deltas would
+            # compound (the grip would run away from the cursor).
+            self._drag_start_global_y = event.globalPosition().toPoint().y()
+            # `setFixedHeight` sets min=max synchronously, so the minimum
+            # height is exactly the box's current height.
+            self._drag_start_height = self.text_edit.minimumHeight()
+            self.grabMouse()
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        if self._drag_start_global_y is not None:
+            delta = (event.globalPosition().toPoint().y()
+                     - self._drag_start_global_y)
+            self._apply_height(self._drag_start_height + delta)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self._drag_start_global_y is not None):
+            self._drag_start_global_y = None
+            self._drag_start_height = None
+            self.releaseMouse()
+            self.settings.setValue(
+                'prompt_box_height', self.text_edit.minimumHeight())
+            event.accept()
+
+    def paintEvent(self, event: QPaintEvent):
+        painter = QPainter(self)
+        painter.setPen(QPen(self.palette().color(QPalette.ColorRole.Mid)))
+        x0 = self.width() // 2 - 8
+        x1 = self.width() // 2 + 8
+        for y in (2, 4, 6):
+            painter.drawLine(x0, y, x1, y)
+        painter.end()
 
 
 class HorizontalLine(QFrame):
@@ -101,14 +182,24 @@ class CaptionSettingsForm(QVBoxLayout):
         self._register(self.basic_settings_form,
                        self.caption_position_combo_box, label='Caption position', group=None)
 
-        # Prompt.
+        # Prompt. The box is short by default; the thin strip under it is
+        # dragged up/down to resize the box to whatever height the user
+        # wants (the size is remembered, like every other setting).
         self.prompt_text_edit = SettingsPlainTextEdit(key='prompt')
         self.prompt_text_edit.setPlaceholderText(
             'Default prompt in use. Write a custom prompt here.')
         self.prompt_text_edit.setToolTip("You can use {tags}, {name}, or {directory}/{folder} to inject data into the prompt.")
-        set_text_edit_height(self.prompt_text_edit, 4)
+        self.prompt_resize_grip = PromptResizeGrip(self.prompt_text_edit,
+                                                   self.settings)
+        # The grip and the box share one container so the per-model row
+        # visibility (the taggers have no prompt row) hides both together.
+        self.prompt_box = QWidget()
+        prompt_box_layout = QVBoxLayout(self.prompt_box)
+        prompt_box_layout.setContentsMargins(0, 0, 0, 0)
+        prompt_box_layout.addWidget(self.prompt_text_edit)
+        prompt_box_layout.addWidget(self.prompt_resize_grip)
         self._register(self.basic_settings_form,
-                       self.prompt_text_edit, SettingGroup.PROMPT)
+                       self.prompt_box, SettingGroup.PROMPT)
 
         # Caption start.
         self.caption_start_line_edit = SettingsLineEdit(key='caption_start')

@@ -22,11 +22,16 @@ The real pHash scan (which decodes the images and pulls in `imagehash` /
 `scipy`) is marked `slow`: it is excluded from the default run.
 
 The dialog sets `WA_DeleteOnClose`, and its `reload_callback` (recorded in
-`dialog._reloads`) closes over the dialog. The `make_dialog` fixture breaks
-that reference cycle and destroys the C++ object via a deferred delete on
-teardown: left to the cyclic GC, the parentless C++ object would die at an
-arbitrary moment — possibly inside a later test's nested event loop,
-re-entrantly mid event dispatch (a segfault).
+`dialog._reloads`) closes over the dialog — as do the group cards and
+groups — so the wrapper is a reference cycle only the cyclic GC can free.
+The `make_dialog` fixture therefore destroys the C++ object on teardown,
+via the deferred-delete event delivered *explicitly* on the GUI thread
+(`processEvents()` never dispatches that event in this PySide6 build):
+left to the GC, the parentless C++ object — and every C++ child of it —
+would be destroyed by whichever thread the GC happens to run on, usually a
+QThreadPool worker, where `~QObject` takes Qt's connection lock while
+shiboken re-ensures the GIL: an ABBA deadlock with the next test's
+`QObject::connect` (held GIL, wanting the same lock).
 """
 import os
 import time
@@ -34,7 +39,8 @@ from pathlib import Path
 
 import pytest
 from PIL import Image as PilImage
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QRadioButton
 
 import dialogs.find_duplicates_dialog as fdd
@@ -78,21 +84,39 @@ def make_dialog():
     yield _make
 
     for dialog in created:
+        # A scan may still be running (its worker on the global pool):
+        # cancel it and wait, so the scanner's C++ object is not destroyed
+        # while a pool thread is still inside its `run()`.
         if dialog._scanner is not None:
             dialog._scanner.cancel()
             QThreadPool.globalInstance().waitForDone(30_000)
-        # The `reload_callback` lambda closes over `dialog`, so
-        # dialog -> callback -> dialog is a reference cycle: without this,
-        # the wrapper (and the parentless C++ object it owns) would die in
-        # the cyclic GC at an arbitrary moment — possibly inside a later
-        # test's nested event loop, deleting the widget tree re-entrantly
-        # mid event dispatch and crashing the app. Break the cycle here,
-        # and let the C++ object die via the deferred-delete event (the
-        # same path `WA_DeleteOnClose` uses), dispatched now on the GUI
-        # thread outside any running event loop.
+        # The C++ dialog must die *now*, on this (GUI) thread, via the
+        # deferred-delete event (the same path `WA_DeleteOnClose` uses).
+        # The wrapper is a reference cycle (the `reload_callback` lambda
+        # closes over the dialog, and the group cards/groups do too), so
+        # without this the C++ object — and every C++ child of it — would
+        # survive the teardown and die in the cyclic GC, which can run on a
+        # QThreadPool worker thread: there `~QObject` takes Qt's
+        # connection lock while shiboken re-ensures the GIL, an ABBA
+        # deadlock with the next test's `QObject::connect` (held GIL,
+        # wanting the same lock). On the GIL-holding GUI thread the
+        # re-ensure is a no-op. Note that `processEvents()` alone never
+        # dispatches the deferred-delete event in this PySide6 build — it
+        # has to be delivered explicitly. The wrappers the GC later frees
+        # are zombies (their C++ objects are already dead), so their
+        # deallocation touches no Qt locks.
         dialog.reload_callback = lambda: None
+        # The scanner is a parentless QObject held only by
+        # `dialog._scanner` (it left the pool's registry when it
+        # finished): destroy it the same way, before the dialog.
+        if dialog._scanner is not None:
+            dialog._scanner.deleteLater()
+            QCoreApplication.instance().sendPostedEvents(
+                dialog._scanner, QEvent.Type.DeferredDelete)
+            dialog._scanner = None
         dialog.deleteLater()
-        QApplication.processEvents()
+        QCoreApplication.instance().sendPostedEvents(
+            dialog, QEvent.Type.DeferredDelete)
 
 
 def _wait_for_scanner(dialog, timeout: float = 120.0):
@@ -359,6 +383,26 @@ def _load_directory(model, populate, qtbot, tmp_path):
     return model
 
 
+def _fake_preview_dialog(monkeypatch) -> list:
+    """Replace `fdd._PreviewDialog` with a recorder (no viewer, no
+    `exec`); return the list of `(keep_widgets, index)` calls it gets."""
+    calls = []
+
+    class _FakePreviewDialog:
+        def __init__(self, parent, keep_widgets, index, thumbnails=None,
+                     stats=None, relations=None):
+            calls.append((keep_widgets, index))
+
+        def setAttribute(self, *args):
+            pass
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(fdd, '_PreviewDialog', _FakePreviewDialog)
+    return calls
+
+
 def _populate_duplicates(directory):
     """Two byte-identical images (one duplicate group) plus one unique
     image. The mtimes are set explicitly: the copy is the newer of the
@@ -612,6 +656,105 @@ class TestDuplicatesRendering:
         group_cards.expand()
         assert group_cards.shown_count == 13
         assert len(group_cards.cards) == 13
+
+    def test_more_tile_click_defers_the_expand(self, make_dialog,
+                                               image_list_model, qtbot,
+                                               tmp_path):
+        # Clicking the "+N more" tile re-populates the card row, and
+        # `setWidget` deletes the previously set row — i.e. this very tile,
+        # whose click handler is still on the stack — so the expand is
+        # deferred to the next event loop pass (a synchronous expand
+        # destroys the tile mid-event and segfaults).
+        def populate(directory):
+            base = make_image(directory / 'base.png')
+            for index in range(1, 13):  # 13 copies in total
+                make_duplicate(base, directory / f'copy{index:02d}.png')
+            make_image(directory / 'unique.png')
+        _load_directory(image_list_model, populate, qtbot, tmp_path)
+        dialog = make_dialog(image_list_model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+
+        group_cards = dialog._group_cards[0]
+        assert group_cards.shown_count == 12
+        row = group_cards.cards_scroll.widget()
+        more_tile = next(label for label in
+                         row.findChildren(fdd._ClickableLabel)
+                         if 'more' in label.text())
+        assert more_tile.text().startswith('+1 more')
+
+        # A real left press on the tile: the handler runs and survives.
+        QTest.mouseClick(more_tile, Qt.MouseButton.LeftButton)
+        # Not yet: the expand is deferred behind this very event.
+        assert not group_cards.expanded
+        deadline = time.time() + 10
+        while not group_cards.expanded and time.time() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert group_cards.expanded
+        assert group_cards.shown_count == 13
+        assert len(group_cards.cards) == 13
+
+    def test_preview_expands_the_group(self, make_dialog, image_list_model,
+                                       qtbot, tmp_path, monkeypatch):
+        # Opening the preview from a collapsed group expands it first: the
+        # viewer pages through (and counts) every image of the group, and
+        # the card row shows the full set behind the preview. The expand
+        # re-populates the row (deleting the clicked card's widget), so it
+        # must not run inside the click event — the preview opens from the
+        # deferred re-invocation instead.
+        def populate(directory):
+            base = make_image(directory / 'base.png')
+            for index in range(1, 13):  # 13 copies in total
+                make_duplicate(base, directory / f'copy{index:02d}.png')
+            make_image(directory / 'unique.png')
+        _load_directory(image_list_model, populate, qtbot, tmp_path)
+        dialog = make_dialog(image_list_model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+
+        group_cards = dialog._group_cards[0]
+        assert group_cards.shown_count == 12
+        calls = _fake_preview_dialog(monkeypatch)
+
+        # A real left press on the 5th shown card's thumbnail (the exact
+        # path the deferral protects: the press handler is still on the
+        # stack when the deferred re-populate deletes the card row).
+        card, member = group_cards.cards[4]
+        QTest.mouseClick(card._preview_zone, Qt.MouseButton.LeftButton)
+        # Not yet: the preview is deferred behind the re-populate.
+        assert calls == []
+        deadline = time.time() + 10
+        while not calls and time.time() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert len(calls) == 1
+        keep_widgets, index = calls[0]
+        # The preview sees the whole group (not the first dozen) and
+        # starts at the clicked image.
+        assert len(keep_widgets) == 13
+        assert index == 4
+        assert _member_image(keep_widgets[4][1]).path == \
+            _member_image(member).path
+        # The group's row is expanded behind the preview.
+        assert group_cards.expanded
+        assert group_cards.shown_count == 13
+
+    def test_preview_small_group_opens_without_deferral(
+            self, scanned_dialog, monkeypatch):
+        # A group with no hidden members opens the preview synchronously
+        # (no deferral pass) and stays collapsed.
+        dialog, _model, _base, _copy = scanned_dialog
+        group_cards = dialog._group_cards[0]
+        calls = _fake_preview_dialog(monkeypatch)
+
+        dialog._show_preview(group_cards, group_cards.cards[0][1])
+
+        assert len(calls) == 1  # before any event loop pass
+        keep_widgets, index = calls[0]
+        assert len(keep_widgets) == 2
+        assert index == 0
+        assert not group_cards.expanded
 
     def test_ignore_persists_exact_key(self, scanned_dialog):
         dialog, _model, _base, copy = scanned_dialog
@@ -1394,6 +1537,83 @@ class TestDestructiveActions:
         assert dialog._reloads == []
         assert dialog._groups  # the results are kept
         assert dialog.status_label.text() == status_before
+
+    def test_move_others_remembers_destination(self, scanned_dialog,
+                                               monkeypatch, tmp_path,
+                                               stubbed_dialogs):
+        # The move picker opens in the folder duplicates were last moved
+        # to (the `duplicate_move_directory` setting), falling back to the
+        # app's directory until one has been chosen.
+        dialog, model, base, copy = scanned_dialog
+        first = tmp_path / 'first'
+        first.mkdir()
+        second = tmp_path / 'second'
+        second.mkdir()
+        app_dir = tmp_path / 'app'
+        app_dir.mkdir()
+        get_settings().setValue('directory_path', str(app_dir))
+
+        opened_in = []
+
+        class _PickFileDialog:
+            @staticmethod
+            def getExistingDirectory(parent, title, directory):
+                opened_in.append(directory)
+                return str(first) if len(opened_in) == 1 else str(second)
+
+        monkeypatch.setattr(fdd, 'QFileDialog', _PickFileDialog)
+
+        dialog.move_others()
+        # Nothing was remembered yet: the picker opened at the app's
+        # directory, and the chosen folder is remembered.
+        assert opened_in == [str(app_dir)]
+        assert get_settings().value('duplicate_move_directory') == \
+            str(first)
+        assert (first / base.path.name).exists()
+        assert dialog._groups == []
+
+        # Restore the moved image and rescan: the next move's picker opens
+        # in the remembered folder, which is replaced by this move's pick.
+        base.path.write_bytes((first / base.path.name).read_bytes())
+        dialog.start_scan()
+        _wait_for_scanner(dialog)
+        assert len(dialog._groups) == 1
+
+        dialog.move_others()
+        assert opened_in == [str(app_dir), str(first)]
+        assert get_settings().value('duplicate_move_directory') == \
+            str(second)
+        # Exactly one of the two copies is in the new folder now (the
+        # keeper is whichever the keep rule picked after the restore).
+        assert len(list(second.iterdir())) == 1
+        assert dialog._groups == []
+
+    def test_move_directory_start_dir_fallback(self, make_dialog,
+                                               load_images, tmp_path):
+        model = load_images(_populate_duplicates)
+        dialog = make_dialog(model)
+        app_dir = tmp_path / 'app'
+        app_dir.mkdir()
+        get_settings().setValue('directory_path', str(app_dir))
+
+        # Nothing remembered: the app's directory.
+        assert dialog._move_directory_start_dir() == str(app_dir)
+
+        # Remembered and present: the remembered folder.
+        remembered = tmp_path / 'moved'
+        remembered.mkdir()
+        get_settings().setValue('duplicate_move_directory',
+                                str(remembered))
+        assert dialog._move_directory_start_dir() == str(remembered)
+
+        # Remembered but gone: back to the app's directory.
+        remembered.rmdir()
+        assert dialog._move_directory_start_dir() == str(app_dir)
+
+        # Neither remembered nor an app directory: empty.
+        get_settings().remove('duplicate_move_directory')
+        get_settings().remove('directory_path')
+        assert dialog._move_directory_start_dir() == ''
 
     def test_tag_others(self, make_dialog, load_images, stubbed_dialogs):
         dialog, model, group, group_cards = _near_pair_dialog(

@@ -112,7 +112,12 @@ plan, and the measured numbers live in `dev_local/testing_plan.md`
   fails the run if the total drops below the floor; the floor is
   baseline-1 and should be **raised** when a change adds tests.
 - **Fixtures** (`tests/conftest.py`, `tests/helpers.py`):
-  - `fresh_settings` (autouse): QSettings pointed at a per-test temp INI.
+  - `fresh_settings` (autouse): clears QSettings before each test; the INI
+    itself lives in a session temp dir — the session fixture
+    `_qsettings_path` points `XDG_CONFIG_HOME` there, because
+    `QSettings.setPath` is a silent no-op in the installed PySide6 (a
+    `setPath`-based redirect keeps writing the developer's real settings
+    file; `test_settings_ini_is_redirected` guards against that).
   - `isolated_env` (autouse): a per-test `XDG_DATA_HOME` (so the default
     SQLite database path is temp and per-test) and yields the DB path.
   - `stubbed_dialogs` (autouse): `get_confirmation_dialog_reply` patched
@@ -542,7 +547,11 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   rule (unchecking the other kept images).
 - **Settings** (QSettings-backed widgets, persisted): `duplicate_scan_scope`
   (`'All images'` default), `duplicate_keep_rule` (`'Largest resolution'`
-  default), `duplicate_merge_tags` (default `False`), `similarity_mode`
+  default), `duplicate_merge_tags` (default `False`), `duplicate_move_directory`
+  (the folder the "Move to folder..." picker opens at — the last folder
+  duplicates were moved to, written by `_perform_move`; empty means the
+  app's directory, and a remembered folder that no longer exists falls back
+  to it), `similarity_mode`
   (`'Duplicates'` default), `similarity_phash_max_distance` (6),
   `similarity_match_mirrored` (False), `similarity_show_ignored` (True —
   whether ignored groups are shown in black and white or hidden entirely).
@@ -754,14 +763,22 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   smoothly scaled to 140 px — no separate decode thread. In Near Duplicates
   mode the cards and the preview also carry the relation text per member
   (`'Representative'`, `'pHash difference: N / 256'`,
-  `'mirrored: N / 256'`).
+  `'mirrored: N / 256'`). If the group is still collapsed behind its
+  "+N more" tile, the preview expands it first (the viewer pages through
+  and counts the *shown* cards, which are the full set only once expanded):
+  the expand re-populates the card row and `setWidget` deletes the previously
+  set row, i.e. the widget emitting this very click, so the whole open is
+  deferred to the next event loop pass (the dialog is modal, so nothing can
+  run in between).
 - **Lazy import** — the dialog module (and with it `models.similarity` and
   its numpy import) is imported only in
   `MainWindow.show_find_duplicates_dialog`, never at app startup;
   `imagehash`/scipy are imported only inside the scan worker's compute
   functions, when a cache miss has to be hashed.
 - Rendering caps: 100 groups shown at a time ("Show next 100 groups"), 12
-  members per group until expanded via a "+N more" tile; cards are built in
+  members per group until expanded via a "+N more" tile (its click defers
+  the expand to the next event loop pass — the expand re-populates the card
+  row and `setWidget` deletes the tile mid-event); cards are built in
   40-card chunks with `processEvents` between.
 
 ### Undo/redo and batch operations

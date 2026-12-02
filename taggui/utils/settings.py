@@ -47,6 +47,10 @@ DEFAULT_SETTINGS = {
     # their tags to the kept image (text-file mode only; in database mode the
     # copies share one tag record).
     'duplicate_merge_tags': False,
+    # Folder the Find Duplicates dialog's "Move to folder..." picker opens
+    # at: the folder duplicates (or similar images) were last moved to.
+    # Empty means the app's current directory.
+    'duplicate_move_directory': '',
     # The Find Duplicates dialog's mode: 'Duplicates' (byte-for-byte
     # identical content; an instant in-memory scan, run automatically when
     # the dialog opens) or 'Near Duplicates' (256-bit perceptual hash; the

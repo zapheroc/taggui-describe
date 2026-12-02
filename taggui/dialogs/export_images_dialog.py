@@ -1,14 +1,15 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Slot
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog,
                                 QGridLayout, QHBoxLayout, QLabel, QMessageBox,
                                 QPushButton, QVBoxLayout)
 
 from models.image_export import (ExportMode, ExportResult, export_images,
                                   plan_export_names)
 from models.image_list_model import ImageListModel, Scope
-from utils.settings_widgets import SettingsComboBox, SettingsLineEdit
+from utils.settings_widgets import (SettingsBigCheckBox, SettingsComboBox,
+                                     SettingsLineEdit)
 from utils.utils import pluralize
 
 # How many files are listed in the override and summary dialogs before the
@@ -55,8 +56,9 @@ class ExportImagesDialog(QDialog):
         folder_layout.addWidget(self.output_folder_line_edit)
         folder_layout.addWidget(self.browse_button)
         grid_layout.addLayout(folder_layout, 2, 1)
-        self.write_text_files_check_box = QCheckBox('Write tags to text files')
-        self.write_text_files_check_box.setChecked(True)
+        self.write_text_files_check_box = SettingsBigCheckBox(
+            key='export_write_text_files', default=True,
+            text='Write tags to text files')
         grid_layout.addWidget(self.write_text_files_check_box, 3, 1)
         layout.addLayout(grid_layout)
         self.export_button = QPushButton('Export')
