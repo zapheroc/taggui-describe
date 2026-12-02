@@ -6,6 +6,11 @@ DEFAULT_SETTINGS = {
     # Common image formats that are supported in PySide6.
     'image_list_file_formats': 'bmp, gif, jpg, jpeg, png, tif, tiff, webp',
     'image_list_image_width': 200,
+    # Small 'WxH' resolution badge painted on the bottom-left corner of the
+    # Images pane thumbnails, and its appearance.
+    'image_list_show_resolution_badge': True,
+    'image_list_resolution_badge_font_size': 10,
+    'image_list_resolution_badge_transparency': 55,
     # When enabled, typing a printable character while the Images pane
     # thumbnails have focus moves focus to the Add Tag input in the Image
     # Tags pane and starts the tag with that character.

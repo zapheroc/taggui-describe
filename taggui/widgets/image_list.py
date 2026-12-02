@@ -309,6 +309,9 @@ class ImageListItemDelegate(QStyledItemDelegate):
     row: an amber 'n/k' indicator marks an image that has at least one
     duplicate file (n is this copy's position among the k files that share
     one record and the same tags), and a blue dot marks an untagged image.
+    When enabled, a 'WxH' resolution badge is painted on the bottom-left
+    corner of the thumbnail (its appearance is user-configurable; see
+    `set_badge_style`).
     """
 
     # Number of lines the tag preview may occupy (the file name has its own
@@ -329,6 +332,26 @@ class ImageListItemDelegate(QStyledItemDelegate):
         # `QFontMetrics` constructions are cached per font instead of being
         # repeated thousands of times (see `sizeHint`).
         self._text_heights_cache: dict[QFont, tuple[int, int]] = {}
+        # Appearance of the resolution badge (see `paint`); the defaults
+        # stand in until the view applies the actual settings (see
+        # `ImageListView.refresh_resolution_badge_style`).
+        self.badge_font_size = DEFAULT_SETTINGS[
+            'image_list_resolution_badge_font_size']
+        self.badge_background_alpha = self.transparency_to_alpha(
+            DEFAULT_SETTINGS['image_list_resolution_badge_transparency'])
+        self.show_badge = DEFAULT_SETTINGS['image_list_show_resolution_badge']
+
+    @staticmethod
+    def transparency_to_alpha(transparency: int) -> int:
+        """0% transparency (fully opaque) maps to alpha 255, 100% to 0."""
+        clamped_transparency = max(0, min(transparency, 100))
+        return round(255 * (100 - clamped_transparency) / 100)
+
+    def set_badge_style(self, font_size: int, transparency: int,
+                        show_badge: bool = True):
+        self.badge_font_size = max(font_size, 1)
+        self.badge_background_alpha = self.transparency_to_alpha(transparency)
+        self.show_badge = show_badge
 
     def _name_font(self, font: QFont) -> QFont:
         """The file name font: slightly smaller than the tag font."""
@@ -365,6 +388,7 @@ class ImageListItemDelegate(QStyledItemDelegate):
         # Draw the thumbnail, then the text to its right.
         text_rect = option.rect
         icon = index.data(Qt.ItemDataRole.DecorationRole)
+        icon_rect = None
         if icon is not None and not icon.isNull():
             icon_size = self._icon_size(widget, icon)
             icon_rect = QRect(option.rect.left(),
@@ -450,6 +474,37 @@ class ImageListItemDelegate(QStyledItemDelegate):
                              Qt.AlignmentFlag.AlignRight
                              | Qt.AlignmentFlag.AlignVCenter,
                              duplicate_indicator)
+
+        # Finally, the resolution badge on the bottom-left corner of the
+        # thumbnail: 'WxH' in white on a rounded, semi-transparent black
+        # background (its appearance is user-configurable; see
+        # `set_badge_style`). Skipped for images without known dimensions or
+        # without a thumbnail yet.
+        if (self.show_badge and image is not None and image.dimensions
+                and icon_rect is not None):
+            resolution_text = (f'{image.dimensions[0]}x{image.dimensions[1]}')
+            overlay_font = QFont(option.font)
+            overlay_font.setPointSize(self.badge_font_size)
+            painter.save()
+            painter.setFont(overlay_font)
+            metrics = painter.fontMetrics()
+            badge_text_rect = metrics.boundingRect(resolution_text)
+            horizontal_padding = max(3, self.badge_font_size // 3)
+            vertical_padding = max(1, self.badge_font_size // 5)
+            badge_rect = badge_text_rect.adjusted(
+                -horizontal_padding, -vertical_padding,
+                horizontal_padding, vertical_padding)
+            badge_rect.moveBottomLeft(icon_rect.bottomLeft())
+            badge_rect.translate(4, -4)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, self.badge_background_alpha))
+            painter.drawRoundedRect(badge_rect, 4, 4)
+            painter.setPen(QColor('#ffffff'))
+            painter.drawText(badge_rect,
+                             Qt.AlignmentFlag.AlignCenter
+                             | Qt.TextFlag.TextSingleLine,
+                             resolution_text)
+            painter.restore()
 
     def sizeHint(self, option: QStyleOptionViewItem,
                  index: QModelIndex) -> QSize:
@@ -560,10 +615,14 @@ class ImageListView(QListView):
         self._context_menu_image = None
         self.setModel(proxy_image_list_model)
         self.setWordWrap(True)
-        self.setItemDelegate(ImageListItemDelegate(self))
+        self.item_delegate = ImageListItemDelegate(self)
+        self.setItemDelegate(self.item_delegate)
         # If the actual height of the image is greater than 3 times the width,
         # the image will be scaled down to fit.
         self.setIconSize(QSize(image_width, image_width * 3))
+        # Apply the saved badge appearance (the delegate was initialized from
+        # the defaults).
+        self.refresh_resolution_badge_style()
 
         invert_selection_action = self.addAction('Invert Selection')
         invert_selection_action.setShortcut('Ctrl+I')
@@ -763,6 +822,27 @@ class ImageListView(QListView):
             self.setCurrentIndex(index)
         finally:
             self._programmatic_current_change = False
+
+    def refresh_resolution_badge_style(self):
+        """Apply the saved resolution-badge settings to the item delegate and
+        repaint. Called when the Settings dialog changes them (no restart
+        needed) and once at construction."""
+        settings = get_settings()
+        badge_font_size = settings.value(
+            'image_list_resolution_badge_font_size',
+            defaultValue=DEFAULT_SETTINGS[
+                'image_list_resolution_badge_font_size'], type=int)
+        badge_transparency = settings.value(
+            'image_list_resolution_badge_transparency',
+            defaultValue=DEFAULT_SETTINGS[
+                'image_list_resolution_badge_transparency'], type=int)
+        show_badge = settings.value(
+            'image_list_show_resolution_badge',
+            defaultValue=DEFAULT_SETTINGS[
+                'image_list_show_resolution_badge'], type=bool)
+        self.item_delegate.set_badge_style(badge_font_size,
+                                           badge_transparency, show_badge)
+        self.viewport().update()
 
     def selectionCommand(self, index, event=None):
         if (event is None
