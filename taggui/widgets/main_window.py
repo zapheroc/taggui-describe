@@ -131,6 +131,9 @@ class MainWindow(QMainWindow):
         # `AutoTokenizer` and exposes the same `tokenizer(text).input_ids`
         # interface the tag editor and `tokens:` filter rely on.
         tokenizer = ClipTokenizer(get_resource_path(TOKENIZER_DIRECTORY_PATH))
+        # The image list's "Sort by" combo uses the same tokenizer for its
+        # `Token count` field (the model is built before the tokenizer).
+        self.image_list_model.set_tokenizer(tokenizer)
         self.proxy_image_list_model = ProxyImageListModel(
             self.image_list_model, tokenizer, tag_separator)
         self.image_list_model.proxy_image_list_model = (
@@ -400,6 +403,11 @@ class MainWindow(QMainWindow):
         if row_count > 0:
             self.image_list.list_view.set_current_image_index(
                 self.proxy_image_list_model.index(select_index, 0))
+            # A load whose sort was deferred to a background token-count
+            # computation reorders (and resets) the model after this
+            # selection: arm the image list to restore it (a no-op when no
+            # such sort is pending).
+            self.image_list.arm_pending_sort_restore()
         # If no images are present there will be no currentChanged signal and
         # therefore no first_image_rendered signal, so show the window now.
         if not self.image_list_model.images:
@@ -520,6 +528,17 @@ class MainWindow(QMainWindow):
             return
         structure_changed, changed_rows = (
             self.image_list_model.apply_refresh_result(result))
+        if ((structure_changed or changed_rows)
+                and not self.image_list.is_default_sort()):
+            # The rows changed (files added or removed, or an image's
+            # content replaced) and the list is not in the default
+            # Path/Ascending order: re-apply the user's sort so the new (or
+            # changed) rows land where the sort puts them (the restore of
+            # the selection the reorder moved happens inside
+            # `apply_current_sort`). The default sort is left alone: it is
+            # the order a load produces, and a refresh with new files
+            # leaves them at the end until the user re-sorts.
+            self.image_list.apply_current_sort()
         if structure_changed and not changed_rows:
             # Only rows were added or removed (no image's content changed),
             # so no `dataChanged` was emitted and the tag counter and the

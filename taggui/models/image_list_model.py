@@ -21,6 +21,7 @@ from models.image_storage import (ImageStorage,
                                    export_images_to_text_files,
                                    get_database_path, get_image_storage,
                                    import_images, read_caption_file)
+from utils.enums import ImageListSortBy, SortOrder
 from utils.image import Image
 from utils.settings import DEFAULT_SETTINGS, get_settings
 from utils.thumbnail_cache import get_max_cache_bytes
@@ -137,7 +138,8 @@ class DirectoryScanTask(QObject, QRunnable):
     paths (see `ImageListModel.load_directory`), so the walk never blocks
     the GUI thread. The paths are returned sorted, so the model's rows are
     in sorted-by-path order from the moment the placeholders are inserted
-    (a directory load never has to sort the list at the end).
+    (the user's sort, if it is not the default Path/Ascending one the scan
+    produces, is applied once at the end, in `on_directory_loaded`).
 
     A failed walk (the directory was removed or is unreadable) reports an
     empty list rather than failing the load.
@@ -540,6 +542,54 @@ class BatchSaveTask(QObject, QRunnable):
             pass
 
 
+class TokenCountTask(QObject, QRunnable):
+    """
+    Compute the token counts a `Token count` sort is missing, on a worker
+    thread, so that the first token sort of a large directory does not
+    tokenize every caption on the GUI thread (a multi-second freeze at the
+    worst moment — right after a load).
+
+    The captions to tokenize are captured on the GUI thread before the task
+    starts (the task itself never reads the model's images), and the result
+    is only applied when the task's generation still matches the model's, so
+    a task superseded by a newer sort or a directory load is discarded.
+    """
+    counts_ready = Signal(int, list)
+
+    def __init__(self, generation: int, tokenizer,
+                 captions: list[tuple[Path, str]], registry: set):
+        QObject.__init__(self)
+        QRunnable.__init__(self)
+        # The thread pool must not delete the C++ object while Python may
+        # still reference it.
+        self.setAutoDelete(False)
+        self.generation = generation
+        self.tokenizer = tokenizer
+        self.captions = captions
+        self.registry = registry
+        registry.add(self)
+
+    @Slot()
+    def run(self):
+        try:
+            counts = []
+            for path, caption in self.captions:
+                # Subtract 2 for the start-of-text and newline tokens.
+                counts.append((path, caption,
+                               len(self.tokenizer(caption).input_ids) - 2))
+            self._notify(counts)
+        finally:
+            self.registry.discard(self)
+
+    def _notify(self, counts: list[tuple[Path, str, int]]):
+        try:
+            self.counts_ready.emit(self.generation, counts)
+        except RuntimeError:
+            # The receiver (and therefore the image list model) has been
+            # destroyed, so there is no one to notify.
+            pass
+
+
 class ImageListModel(QAbstractListModel):
     update_undo_and_redo_actions_requested = Signal()
     # Emitted on the GUI thread when a directory has finished loading and the
@@ -557,6 +607,14 @@ class ImageListModel(QAbstractListModel):
     # Emitted on the GUI thread as the metadata load progresses:
     # (images loaded so far, total number of images in the directory).
     directory_load_progress = Signal(int, int)
+    # Emitted on the GUI thread after a background token-count computation
+    # (for the `Token count` sort field, see `TokenCountTask`) has filled the
+    # model's cache and `on_token_counts_ready` has re-applied the active
+    # sort (synchronously, because every count is cached by then). The
+    # payload is whether that re-application actually reordered the model —
+    # and so reset it, clearing the view's selection. The image list uses it
+    # to restore the selection it captured when the sort was requested.
+    token_sort_ready = Signal(bool)
 
     def __init__(self, image_list_image_width: int, tag_separator: str):
         super().__init__()
@@ -688,6 +746,21 @@ class ImageListModel(QAbstractListModel):
         # Strong references to running tasks so that they are not garbage
         # collected while the thread pools still reference them.
         self._running_tasks: set = set()
+        # The token counter (see `MainWindow`), set after construction via
+        # `set_tokenizer` (the model is built before the tokenizer). Used by
+        # the `Token count` sort field; None until set (the field then
+        # compares every image as zero, like the `tokens:` filter before the
+        # tokenizer is available).
+        self.tokenizer = None
+        # (caption text, count) per image path for the `Token count` sort
+        # field. The stored text lets a re-sort detect the entries whose tags
+        # changed since (and recompute just those) without any invalidation at
+        # the edit sites; cleared on a directory load (the paths are gone).
+        self._token_counts: dict[Path, tuple[str, int]] = {}
+        # Incremented for each token-count sort task and by `load_directory`;
+        # a task that completes after a newer one started (or a load) is
+        # discarded.
+        self._token_sort_generation = 0
         # The on-disk thumbnail cache may hold entries from earlier sessions
         # (see `thumbnail_cache.py`); evict the least recently used ones
         # past the configured size limit, on a background thread so the
@@ -704,6 +777,12 @@ class ImageListModel(QAbstractListModel):
 
     def rowCount(self, parent=None) -> int:
         return len(self.images)
+
+    def path_to_row(self, path: Path) -> int | None:
+        """The row of the loaded image at `path` (the image list widget's
+        "Sort by" reorder restores the selection through it), or None when
+        the image is not loaded."""
+        return self._path_to_row.get(path)
 
     def data(self, index, role=None) -> Image | str | QIcon | QSize:
         # The index may be invalid or point past the end of `self.images`:
@@ -785,6 +864,11 @@ class ImageListModel(QAbstractListModel):
         # Discard the results of any in-flight thumbnail generation pass.
         self.thumbnail_generation += 1
         self.directory_load_generation += 1
+        # A new directory replaces the images: the token-count cache is for
+        # the old paths, and any in-flight token-count task (which was started
+        # for the previous list) is superseded.
+        self._token_counts.clear()
+        self._token_sort_generation += 1
         generation = self.directory_load_generation
         # Abandon the load this one supersedes: its tasks that have not
         # started yet see the flag at the top of run() and do none of their
@@ -830,8 +914,10 @@ class ImageListModel(QAbstractListModel):
         self.directory_load_total = total
         self.directory_load_processed = 0
         # One placeholder row per image, in the scan's sorted order: from
-        # now on the rows are stable for the rest of the load (a directory
-        # load never has to sort or reorder the list).
+        # now on the rows are stable for the rest of the load (the load
+        # never has to sort or reorder the list; the user's sort, if it is
+        # not the default Path/Ascending one the scan produces, is applied
+        # once at the end, in `on_directory_loaded`).
         self.beginInsertRows(QModelIndex(), 0, total - 1)
         self.images = [Image(path, None, [], '') for path in image_paths]
         self.endInsertRows()
@@ -961,17 +1047,29 @@ class ImageListModel(QAbstractListModel):
         self.thumbnail_generation += 1
         self._path_to_row = {image.path: row
                              for row, image in enumerate(self.images)}
-        # The duplicate groups are now complete: rebuild the index (which
-        # resets the flags of the images that turned out to be unique and
-        # fixes the group positions to the final row order) and update the
-        # rows whose flags changed while the load was in flight.
-        old_flags = [(image.duplicate_count, image.duplicate_position)
-                     for image in self.images]
-        self._build_duplicate_index()
+        # Apply the user's sort (see `sort_images`): the scan produced the
+        # default Path/Ascending order, which a non-default sort replaces.
+        # The rows are stable up to here (the chunk merges are in place), so
+        # a reorder is one final reset; the duplicate positions fixed below
+        # then follow the final row order.
+        reordered = self._sort_loaded_images()
+        # The duplicate groups are now complete: reset the flags of the
+        # images that turned out to be unique and fix the group positions to
+        # the final row order (the sort already rebuilt the index when it
+        # reordered the rows, so it is rebuilt here only otherwise). The
+        # flags are captured after that, so the rows reported changed below
+        # are the ones whose flags changed while the load was in flight
+        # (after a reorder there are none: the reset already re-drew every
+        # row with the final flags).
+        old_flags = {id(image): (image.duplicate_count,
+                                 image.duplicate_position)
+                     for image in self.images}
+        if not reordered:
+            self._build_duplicate_index()
         changed_rows = [row for row, image in enumerate(self.images)
-                        if (image.duplicate_count != old_flags[row][0]
-                            or image.duplicate_position
-                            != old_flags[row][1])]
+                        if (image.duplicate_count,
+                            image.duplicate_position)
+                        != old_flags[id(image)]]
         # One combined `dataChanged` over the changed rows (a range that
         # spans a few extra unchanged rows is cheaper than one signal per
         # row).
@@ -994,6 +1092,229 @@ class ImageListModel(QAbstractListModel):
         self.directory_load_in_progress_changed.emit(False)
         self.directory_loaded.emit()
         self.start_thumbnail_generation()
+
+    def set_tokenizer(self, tokenizer) -> None:
+        """Set the token counter used by the `Token count` sort field (set
+        by `MainWindow`, where it is constructed once for the `tokens:`
+        filter, the tag editor's counter and the model). Until it is set,
+        the field counts every image as zero, like the `tokens:` filter
+        before the tokenizer is available."""
+        self.tokenizer = tokenizer
+
+    def _current_sort(self) -> tuple[ImageListSortBy, SortOrder]:
+        """The sort the image list should be in, from the persisted
+        `image_list_sort_by` / `image_list_sort_order` settings (a stored
+        value with no matching enum member falls back to the default, like
+        the Find Duplicates dialog's mode combo)."""
+        settings = get_settings()
+        sort_by = settings.value(
+            'image_list_sort_by',
+            defaultValue=DEFAULT_SETTINGS['image_list_sort_by'], type=str)
+        try:
+            sort_by = ImageListSortBy(sort_by)
+        except ValueError:
+            sort_by = ImageListSortBy.PATH
+        sort_order = settings.value(
+            'image_list_sort_order',
+            defaultValue=DEFAULT_SETTINGS['image_list_sort_order'], type=str)
+        try:
+            sort_order = SortOrder(sort_order)
+        except ValueError:
+            sort_order = SortOrder.ASCENDING
+        return sort_by, sort_order
+
+    def _stale_token_captions(self) -> list[tuple[Path, str]]:
+        """The (path, caption text) pairs whose token count the `Token
+        count` sort field does not have yet: never computed, or computed
+        for a different tag list. The cache entry stores the caption text
+        it was computed from, so a re-sort detects the changed entries
+        without any invalidation at the tag edit sites."""
+        stale = []
+        for image in self.images:
+            cached = self._token_counts.get(image.path)
+            caption = self.tag_separator.join(image.tags)
+            if cached is None or cached[0] != caption:
+                stale.append((image.path, caption))
+        return stale
+
+    def _start_token_count_task_if_needed(self) -> bool:
+        """Start the background computation of the token counts a `Token
+        count` sort is missing (see `TokenCountTask`). Returns True when
+        the sort must wait for the task: it is then applied by
+        `on_token_counts_ready`, which emits `token_sort_ready`."""
+        if self.tokenizer is None:
+            return False
+        stale_captions = self._stale_token_captions()
+        if not stale_captions:
+            return False
+        self._token_sort_generation += 1
+        task = TokenCountTask(self._token_sort_generation, self.tokenizer,
+                              stale_captions, self._running_tasks)
+        task.counts_ready.connect(self.on_token_counts_ready)
+        self.directory_load_thread_pool.start(task)
+        return True
+
+    @Slot(int, list)
+    def on_token_counts_ready(self, generation: int,
+                              counts: list[tuple[Path, str, int]]):
+        # The task was superseded by a newer token-count task or a
+        # directory load: its counts belong to a list that is gone.
+        if generation != self._token_sort_generation:
+            return
+        for path, caption, count in counts:
+            self._token_counts[path] = (caption, count)
+        # The counts the sort was waiting for are cached now: apply the
+        # sort (whatever field is active; with the token field active every
+        # count is cached, so it runs synchronously) and tell the image
+        # list whether the re-application reordered the model — it restores
+        # the selection it captured when the sort was requested
+        # (unconditionally when the reorder reset the model and cleared the
+        # view's selection).
+        reordered = self.sort_images()
+        self.token_sort_ready.emit(reordered)
+
+    def _build_sort_key(self, sort_by: ImageListSortBy):
+        """Return the key function of one `sort_images` pass.
+
+        The keys compare case-sensitively, and the path is the tie-break of
+        every field (two loaded images always have different paths), so the
+        order is total. The file fields read one `os.stat` per path for the
+        duration of the pass (memoized; a path that cannot be stat'ed
+        sorts as the oldest / smallest file).
+        """
+        file_stat_by_path: dict[Path, os.stat_result | None] = {}
+
+        def get_file_stat(image: Image) -> os.stat_result | None:
+            file_stat = file_stat_by_path.get(image.path)
+            if file_stat is not None:
+                return file_stat
+            try:
+                file_stat = image.path.stat()
+            except OSError:
+                file_stat = None
+            file_stat_by_path[image.path] = file_stat
+            return file_stat
+
+        def get_sort_key(image: Image):
+            if sort_by is ImageListSortBy.PATH:
+                # The `Path` itself: `sorted()` compares paths by their
+                # parts, which is exactly the order the directory scan
+                # produces (the default sort's fast path relies on the
+                # identity).
+                primary_sort = image.path
+            elif sort_by is ImageListSortBy.NAME:
+                primary_sort = image.path.name
+            elif sort_by is ImageListSortBy.MODIFIED_TIME:
+                file_stat = get_file_stat(image)
+                primary_sort = file_stat.st_mtime_ns if file_stat else 0
+            elif sort_by is ImageListSortBy.CREATED_TIME:
+                # `st_ctime` is the creation time on Windows, but the
+                # inode-change time on Linux (a copied file shows the copy
+                # time, not its origin).
+                file_stat = get_file_stat(image)
+                primary_sort = file_stat.st_ctime_ns if file_stat else 0
+            elif sort_by is ImageListSortBy.FILE_SIZE:
+                file_stat = get_file_stat(image)
+                primary_sort = file_stat.st_size if file_stat else 0
+            elif sort_by is ImageListSortBy.RESOLUTION:
+                if image.dimensions:
+                    width, height = image.dimensions
+                    primary_sort = width * height
+                else:
+                    primary_sort = 0
+            elif sort_by is ImageListSortBy.TAG_COUNT:
+                primary_sort = len(image.tags)
+            elif sort_by is ImageListSortBy.TOKEN_COUNT:
+                cached = self._token_counts.get(image.path)
+                primary_sort = cached[1] if cached else 0
+            else:  # ImageListSortBy.DESCRIPTION_LENGTH
+                primary_sort = len(image.description)
+            return primary_sort, image.path
+
+        return get_sort_key
+
+    def sort_images(self) -> bool:
+        """
+        Sort the loaded images by the persisted `image_list_sort_by` /
+        `image_list_sort_order` settings (the image list's "Sort by" combo
+        and order button).
+
+        Returns True when the rows were actually reordered (the model was
+        reset, the position-based undo/redo history cleared, and the
+        duplicate positions re-fixed), so that the caller can restore the
+        selection it remembers. A `Token count` sort whose counts are not
+        all cached yet starts the computation on a worker thread and
+        returns False; the sort is then applied by
+        `on_token_counts_ready`, which emits `token_sort_ready`.
+
+        A directory load applies the same sort itself in
+        `on_directory_loaded` (skipping it entirely for the default
+        Path/Ascending order, which the scan produces), so a sort while a
+        load is in flight is discarded.
+        """
+        if self.directory_load_worker is not None or len(self.images) <= 1:
+            return False
+        sort_by, sort_order = self._current_sort()
+        if sort_by is ImageListSortBy.TOKEN_COUNT:
+            if self._start_token_count_task_if_needed():
+                return False
+        return self._reorder_images(sort_by, sort_order)
+
+    def _sort_loaded_images(self) -> bool:
+        """Apply the persisted sort to the freshly loaded list (see
+        `sort_images`). Called from `on_directory_loaded`, where the rows
+        are stable and the load is still in progress, so the
+        load-in-progress guard of `sort_images` does not apply. For the
+        default Path/Ascending order the scan already produced exactly the
+        sort order (its `sorted()` over `Path` objects is what the `Path`
+        key compares), so it skips the whole sort pass: no keys, no
+        `sorted()` call, no identity check, no reset."""
+        if len(self.images) <= 1:
+            return False
+        sort_by, sort_order = self._current_sort()
+        if (sort_by is ImageListSortBy.PATH
+                and sort_order is SortOrder.ASCENDING):
+            return False
+        if sort_by is ImageListSortBy.TOKEN_COUNT:
+            if self._start_token_count_task_if_needed():
+                return False
+        return self._reorder_images(sort_by, sort_order)
+
+    def _reorder_images(self, sort_by: ImageListSortBy,
+                        sort_order: SortOrder) -> bool:
+        """Reorder `self.images` by `sort_by` / `sort_order` with one
+        model reset. Returns True when the order actually changed."""
+        get_sort_key = self._build_sort_key(sort_by)
+        sorted_images = sorted(self.images, key=get_sort_key,
+                               reverse=(sort_order is SortOrder.DESCENDING))
+        # The no-op check compares identities, not values: it is cheaper
+        # than a field-wise `Image` comparison, and it stays correct if
+        # `Image`'s compared fields ever change (the paths are unique among
+        # the loaded images, so the two would say the same today).
+        if all(current is reordered
+               for current, reordered in zip(self.images, sorted_images)):
+            return False
+        # The undo/redo history stores the images' tags and descriptions by
+        # row position (see `HistoryItem`), which a reorder invalidates:
+        # clear it, exactly as a directory load or a refresh does.
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self._last_undo_push = None
+        self.newest_history_item = None
+        self.beginResetModel()
+        self.images = sorted_images
+        # The duplicate positions (the `n/k` badges) follow the list
+        # order: fix them inside the reset so the re-laid-out rows are
+        # drawn with the final positions.
+        self._build_duplicate_index()
+        self.endResetModel()
+        self._path_to_row = {image.path: row
+                             for row, image in enumerate(self.images)}
+        # The in-flight thumbnail tasks are keyed by row: their row
+        # numbers are stale.
+        self.thumbnail_generation += 1
+        self.update_undo_and_redo_actions_requested.emit()
+        return True
 
     def snapshot_file_times(self) -> dict:
         """
@@ -1035,7 +1356,8 @@ class ImageListModel(QAbstractListModel):
 
         In database mode a record is keyed by the image's content, so a group
         of two or more files is a set of duplicates sharing one record. The
-        position follows the list order (the images are sorted by path).
+        position follows the list order (the scan's path order, or the
+        user's sort when one is active, see `sort_images`).
         """
         rows_by_hash: dict[str, list[int]] = {}
         for row, image in enumerate(self.images):
@@ -1092,41 +1414,42 @@ class ImageListModel(QAbstractListModel):
             # ctime, so it would miss the cache and be re-hashed anyway; this
             # is for tidiness.
             self.storage.prune_hash_cache(result.removed_paths)
+            # The removed images' cached token counts are for paths that are
+            # gone: drop them (a re-created file's tags may differ, and the
+            # cache entry's stored text detects that when it reappears).
+            for image_path in result.removed_paths:
+                self._token_counts.pop(image_path, None)
 
-        # Additions: files that newly appeared. Insert them at their
-        # sorted-by-path position so the list stays sorted by path (as a
-        # directory load produces it).
+        # Additions: files that newly appeared. Append them as one batch,
+        # in the scanner's path-sorted order (one row insertion instead of
+        # one per image, each of which would make the proxy model and the
+        # view process an insertion on its own). With the default
+        # Path/Ascending sort the appended files stay at the end of the
+        # list until the user re-sorts (see `sort_images`); with any other
+        # active sort the caller re-applies it, which puts the new rows
+        # where the sort puts them.
         if result.added_images:
             existing_paths = {image.path for image in self.images}
             new_images = [image for image in result.added_images
                           if image.path not in existing_paths]
             if new_images:
                 structure_changed = True
-                new_index = 0
-                row = 0
-                while new_index < len(new_images) and row < len(self.images):
-                    if new_images[new_index].path < self.images[row].path:
-                        self.beginInsertRows(QModelIndex(), row, row)
-                        self.images.insert(row, new_images[new_index])
-                        self.endInsertRows()
-                        new_index += 1
-                        row += 1
-                    else:
-                        row += 1
-                while new_index < len(new_images):
-                    row = len(self.images)
-                    self.beginInsertRows(QModelIndex(), row, row)
-                    self.images.insert(row, new_images[new_index])
-                    self.endInsertRows()
-                    new_index += 1
+                first_row = len(self.images)
+                self.beginInsertRows(QModelIndex(), first_row,
+                                     first_row + len(new_images) - 1)
+                self.images.extend(new_images)
+                self.endInsertRows()
+        # The removals and additions shifted the rows: rebuild the path ->
+        # row map (the updates below and consumers such as the image list
+        # widget's selection restore look rows up through it).
+        self._path_to_row = {image.path: row
+                             for row, image in enumerate(self.images)}
 
         # Updates: files whose content (and, in text-file mode, whose
         # caption file) changed on disk.
         if result.updates:
-            path_to_row = {image.path: row
-                           for row, image in enumerate(self.images)}
             for image_path, entry in result.updates.items():
-                row = path_to_row.get(image_path)
+                row = self._path_to_row.get(image_path)
                 if row is None:
                     continue
                 image = self.images[row]
