@@ -15,6 +15,12 @@ DEFAULT_SETTINGS = {
     # thumbnails have focus moves focus to the Add Tag input in the Image
     # Tags pane and starts the tag with that character.
     'image_list_auto_focus_add_tag_box': True,
+    # The field the image list is sorted by (one of the `ImageListSortBy`
+    # values) and the sort direction (one of the `SortOrder` values). The
+    # default (Path, Ascending) is exactly the order a directory load
+    # produces, so the model skips the sort pass entirely for it.
+    'image_list_sort_by': 'Path',
+    'image_list_sort_order': 'Ascending',
     # Maximum zoom factor for the single-image preview (1 = native size).
     'max_image_preview_zoom': 6,
     'tag_separator': ',',

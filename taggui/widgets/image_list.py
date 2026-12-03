@@ -26,9 +26,11 @@ from pyparsing import (CaselessKeyword, CaselessLiteral, Group, OpAssoc,
 from dialogs.filter_help_dialog import FilterHelpDialog
 from models.image_export import list_existing_names, unique_name
 from models.proxy_image_list_model import ProxyImageListModel
+from utils.enums import ImageListSortBy, SortOrder
 from utils.image import Image
 from utils.settings import DEFAULT_SETTINGS, get_settings
-from utils.settings_widgets import SettingsComboBox
+from utils.settings_widgets import (FocusedScrollSettingsComboBox,
+                                    SettingsComboBox)
 from utils.utils import (get_confirmation_dialog_reply, get_resource_path,
                          pluralize)
 
@@ -297,6 +299,23 @@ class FilterLineEdit(QLineEdit):
 class SelectionMode(str, Enum):
     DEFAULT = 'Default'
     TOGGLE = 'Toggle'
+
+
+# The display labels of the `ImageListSortBy` fields in the image list's
+# "Sort by" combo (the combo stores the enum's value as the item data; the
+# labels differ from the values, which is why the combo's items are added
+# one by one with `addItem` instead of `addItems`).
+IMAGE_LIST_SORT_DISPLAY_LABELS: dict[ImageListSortBy, str] = {
+    ImageListSortBy.PATH: 'Path',
+    ImageListSortBy.NAME: 'Name',
+    ImageListSortBy.MODIFIED_TIME: 'Modified',
+    ImageListSortBy.CREATED_TIME: 'Created',
+    ImageListSortBy.FILE_SIZE: 'File size',
+    ImageListSortBy.RESOLUTION: 'Resolution',
+    ImageListSortBy.TAG_COUNT: 'Tag count',
+    ImageListSortBy.TOKEN_COUNT: 'Token count',
+    ImageListSortBy.DESCRIPTION_LENGTH: 'Description',
+}
 
 
 class ImageListItemDelegate(QStyledItemDelegate):
@@ -1198,6 +1217,45 @@ class ImageList(QDockWidget):
         # Duplicates are detected by content hash in both storage modes, so
         # the button is always visible.
         selection_mode_layout.addWidget(self.filter_duplicates_button)
+        sort_layout = QHBoxLayout()
+        sort_label = QLabel('Sort by')
+        # The combo stores the `ImageListSortBy` value as the item data
+        # (the display labels differ from the values, so `addItems` — which
+        # would persist and restore the display text — cannot be used); the
+        # value is persisted by the change handlers below.
+        self.sort_by_combo_box = FocusedScrollSettingsComboBox(
+            key='image_list_sort_by')
+        for sort_by in ImageListSortBy:
+            self.sort_by_combo_box.addItem(
+                IMAGE_LIST_SORT_DISPLAY_LABELS[sort_by], sort_by.value)
+        saved_sort_by = get_settings().value(
+            'image_list_sort_by',
+            defaultValue=DEFAULT_SETTINGS['image_list_sort_by'], type=str)
+        saved_sort_by_index = self.sort_by_combo_box.findData(saved_sort_by)
+        if saved_sort_by_index == -1:
+            # A stored value the combo has no item for (e.g. an old value):
+            # fall back to the first item, like the Find Duplicates
+            # dialog's mode combo.
+            saved_sort_by_index = self.sort_by_combo_box.findData(
+                ImageListSortBy.PATH.value)
+        self.sort_by_combo_box.setCurrentIndex(max(saved_sort_by_index, 0))
+        self.sort_order_button = QPushButton()
+        self.sort_order_button.setFixedWidth(
+            self.sort_order_button.sizeHint().width() + 6)
+        saved_sort_order = get_settings().value(
+            'image_list_sort_order',
+            defaultValue=DEFAULT_SETTINGS['image_list_sort_order'], type=str)
+        self.is_sort_descending = (saved_sort_order == SortOrder.DESCENDING)
+        self.update_sort_order_button()
+        # The selection to restore when a deferred (token-count) sort
+        # finishes (set by `apply_current_sort` for a widget-driven sort
+        # and by `arm_pending_sort_restore` after a directory load, which
+        # can defer its sort the same way); None until such a sort is in
+        # flight.
+        self._pending_sort_restore: tuple[Path | None, set[Path]] | None = None
+        sort_layout.addWidget(sort_label)
+        sort_layout.addWidget(self.sort_by_combo_box, stretch=1)
+        sort_layout.addWidget(self.sort_order_button)
         # The directory-loading progress bar, shown under the Selection mode
         # row only while a directory load is in flight. It mirrors the
         # Auto-Captioner's bar: indeterminate while the file paths are being
@@ -1213,6 +1271,7 @@ class ImageList(QDockWidget):
         layout = QVBoxLayout(container)
         layout.addLayout(filter_layout)
         layout.addLayout(selection_mode_layout)
+        layout.addLayout(sort_layout)
         layout.addWidget(self.loading_progress_bar)
         layout.addWidget(self.list_view)
         layout.addWidget(self.image_index_label)
@@ -1221,6 +1280,9 @@ class ImageList(QDockWidget):
         self.selection_mode_combo_box.currentTextChanged.connect(
             self.set_selection_mode)
         self.set_selection_mode(self.selection_mode_combo_box.currentText())
+        self.sort_by_combo_box.currentIndexChanged.connect(
+            lambda _: self.handle_sort_by_changed())
+        self.sort_order_button.clicked.connect(self.toggle_sort_order)
 
         # Show the progress bar for the duration of a directory load.
         source_model = self.proxy_image_list_model.sourceModel()
@@ -1229,6 +1291,10 @@ class ImageList(QDockWidget):
         source_model.directory_load_progress.connect(
             self._on_directory_load_progress)
         source_model.directory_loaded.connect(self._on_directory_loaded)
+        source_model.token_sort_ready.connect(self._on_token_sort_ready)
+        # Apply the saved sort (a no-op while no directory is loaded; the
+        # load applies the same sort itself once the images are in).
+        self.apply_current_sort()
 
     @Slot()
     def _on_directory_load_started(self):
@@ -1255,6 +1321,150 @@ class ImageList(QDockWidget):
         elif selection_mode == SelectionMode.TOGGLE:
             self.list_view.setSelectionMode(
                 QAbstractItemView.SelectionMode.MultiSelection)
+
+    def is_default_sort(self) -> bool:
+        """True while the combo holds the default (Path, Ascending) sort:
+        the order a directory load produces, which a refresh deliberately
+        leaves alone (see `ImageListModel.sort_images`)."""
+        return (self.sort_by_combo_box.currentData()
+                == ImageListSortBy.PATH.value
+                and not self.is_sort_descending)
+
+    def apply_current_sort(self):
+        # Remember the current image and the whole selection by path, so
+        # the reorder can put them back (a re-sort, e.g. after a refresh,
+        # must not lose a multi-selection or move the current image).
+        current_image_path, selected_paths = self._capture_image_selection()
+        source_model = self.proxy_image_list_model.sourceModel()
+        if source_model.sort_images():
+            # The rows moved: restore the selection the reorder shuffled.
+            self._restore_image_selection(current_image_path, selected_paths)
+            self._pending_sort_restore = None
+        else:
+            # Either the order was already correct (nothing to restore) or
+            # a `Token count` sort deferred to the background count
+            # computation (the reorder then happens in
+            # `on_token_counts_ready` and the restore in
+            # `_on_token_sort_ready`). Keeping the capture in both cases is
+            # harmless: in the no-op case nothing can follow it (a load
+            # would have discarded the in-flight task), so the capture
+            # simply stands until the next sort.
+            self._pending_sort_restore = (current_image_path,
+                                          selected_paths)
+
+    def arm_pending_sort_restore(self):
+        """Remember the current selection so the reorder of a pending
+        deferred (token-count) sort can restore it. Called by
+        `MainWindow.on_directory_loaded` after it has selected the
+        requested image: a directory load that deferred its sort to a
+        background token-count computation reorders (and resets) the model
+        after that selection, and without this the selection would be lost.
+        Harmless when no such sort is pending (the capture is simply
+        overwritten by the next sort)."""
+        self._pending_sort_restore = self._capture_image_selection()
+
+    def handle_sort_by_changed(self):
+        sort_by = self.sort_by_combo_box.currentData()
+        get_settings().setValue('image_list_sort_by', sort_by)
+        self.apply_current_sort()
+
+    def toggle_sort_order(self):
+        self.is_sort_descending = not self.is_sort_descending
+        get_settings().setValue(
+            'image_list_sort_order',
+            (SortOrder.DESCENDING if self.is_sort_descending
+             else SortOrder.ASCENDING).value)
+        self.update_sort_order_button()
+        self.apply_current_sort()
+
+    def update_sort_order_button(self):
+        if self.is_sort_descending:
+            self.sort_order_button.setText('↓')
+            return
+        self.sort_order_button.setText('↑')
+
+    @Slot(bool)
+    def _on_token_sort_ready(self, reordered: bool):
+        # The model finished computing the token counts a `Token count`
+        # sort was waiting for and re-applied the sort: restore the
+        # selection captured when the sort was requested. When the
+        # re-application reordered the model, the reset already cleared
+        # the view's selection (so the capture is the only state to
+        # restore); when it did not, the rows stand as they were and the
+        # restore is skipped if the user changed the selection while the
+        # counts were computing.
+        if self._pending_sort_restore is None:
+            return
+        current_image_path, selected_paths = self._pending_sort_restore
+        self._pending_sort_restore = None
+        if not reordered and self._capture_image_selection() \
+                != (current_image_path, selected_paths):
+            return
+        self._restore_image_selection(current_image_path, selected_paths)
+
+    def _capture_image_selection(self) -> tuple[Path | None, set[Path]]:
+        """The current image and the selected images, by path (the paths
+        survive a reorder; the rows do not)."""
+        current_image_path = None
+        current_proxy_index = self.list_view.currentIndex()
+        if current_proxy_index.isValid():
+            current_image = current_proxy_index.data(Qt.ItemDataRole.UserRole)
+            if current_image is not None:
+                current_image_path = current_image.path
+        selected_paths = set()
+        for index in self.list_view.selectedIndexes():
+            image = index.data(Qt.ItemDataRole.UserRole)
+            if image is not None:
+                selected_paths.add(image.path)
+        return current_image_path, selected_paths
+
+    def _restore_image_selection(self, current_image_path: Path | None,
+                                 selected_paths: set[Path]):
+        """Re-select the image(s) a sort just moved, by path. Images the
+        current filter hides are skipped (they have no visible row to
+        select). The current image is restored even when it is not part
+        of the selection (e.g. Ctrl+clicking the current row deselects
+        it), and when there is no current image at all the current index
+        lands on the topmost restored selected row — the selection is
+        never dropped just because the current image cannot be found
+        among it."""
+        source_model = self.proxy_image_list_model.sourceModel()
+        proxy_model = self.proxy_image_list_model
+        # The visible selected rows: source row -> fresh proxy index.
+        selected_rows: dict[int, QModelIndex] = {}
+        for path in selected_paths:
+            row = source_model.path_to_row(path)
+            if row is None:
+                continue
+            proxy_index = proxy_model.mapFromSource(source_model.index(row))
+            if not proxy_index.isValid():
+                continue
+            selected_rows[row] = proxy_index
+        current_proxy_index = None
+        if current_image_path is not None:
+            row = source_model.path_to_row(current_image_path)
+            if row is not None:
+                candidate = proxy_model.mapFromSource(source_model.index(row))
+                if candidate.isValid():
+                    current_proxy_index = candidate
+        if current_proxy_index is None:
+            if not selected_rows:
+                return
+            # No current image to restore (or its row is hidden by the
+            # current filter): fall back to the topmost selected row.
+            current_proxy_index = selected_rows[min(selected_rows)]
+        selection = QItemSelection()
+        for row in sorted(selected_rows):
+            selection.append(QItemSelectionRange(selected_rows[row]))
+        # `NoUpdate` never consults the keyboard state (unlike the view's
+        # setCurrentIndex, where a held Ctrl would add to the selection),
+        # and the ClearAndSelect that follows replaces whatever the reset
+        # left behind.
+        self.list_view.selectionModel().setCurrentIndex(
+            current_proxy_index,
+            QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.list_view.selectionModel().select(
+            selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
 
     @Slot()
     def show_filter_help_dialog(self):

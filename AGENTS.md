@@ -27,7 +27,15 @@ does not):
   database record and are kept in sync.
 - The **PixAI Tagger** (`pixai-labs/pixai-tagger-v1.0`) alongside the WD Tagger
   as the fast "tagger" models (both vectorized — see "Performance notes").
-- A **multi-image grid preview** in the image viewer (variant grid).
+- A **multi-image grid preview** in the image viewer (variant grid). The
+  grid is torn down when the proxy model is reset (`modelReset` →
+  `exit_grid`): a reset invalidates every stored proxy index, and one used
+  after the reset still passes `isValid()`/`model()` checks but dangles —
+  dereferencing it (e.g. by a grid-cell `loaded` signal queued before the
+  reset) segfaults. The selection sync (or a sort's selection restore)
+  re-enters the grid with fresh indices; a refresh that only inserts rows
+  does not reset, so the grid survives it via the scheduled variant-group
+  resync.
 - A **Find Duplicates** dialog (`Tools` -> `Find Duplicates...`,
   `taggui/dialogs/find_duplicates_dialog.py`): a single dialog with two
   modes. **Duplicates** (default) reviews groups of byte-identical images
@@ -105,7 +113,7 @@ plan, and the measured numbers live in `dev_local/testing_plan.md`
   this). It is **sequential by contract** — process-global QSettings paths,
   module globals, and single-writer SQLite DBs make xdist unsound.
 - **Configuration**: `pytest.ini` (`addopts` = `-ra -m "not slow and not
-  heavy" --cov=taggui --cov-fail-under=65`, the `slow`/`heavy` markers) and
+  heavy" --cov=taggui --cov-fail-under=68`, the `slow`/`heavy` markers) and
   `.coveragerc` (`source = taggui` — a *directory*, because the app imports
   as top-level modules — with the gate omitting `run_gui.py` and the
   real-model backends that only run with a model loaded). The coverage gate
@@ -170,7 +178,9 @@ taggui/run_gui.py                  Entry point (QApplication, warning suppressio
 taggui/widgets/main_window.py      MainWindow: assembles everything, menus,
                                    shortcuts, signal wiring (the app's "glue")
 taggui/widgets/image_list.py       Images pane; FilterLineEdit with the pyparsing
-                                   filter grammar; image context menu actions;
+                                   filter grammar; the "Sort by" row (nine
+                                   fields, persisted — see "Image list"
+                                   sorting); image context menu actions;
                                    `trash_images` / `move_images_to_folder`
                                    (shared file-move helpers, also used by the
                                    Find Duplicates dialog)
@@ -844,6 +854,91 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   CLIP ViT base patch32 tokenizer (see below) and subtract 2 tokens for BOS +
   newline.
 
+### Image list sorting (fork)
+
+The Images pane has a "Sort by" row (below the Selection mode row,
+`taggui/widgets/image_list.py`): a combo over the nine `ImageListSortBy`
+fields (`utils/enums.py`) plus an ascending/descending button. Both are
+persisted (`image_list_sort_by`, default `'Path'`; `image_list_sort_order`,
+default `'Ascending'`) and applied live — a change re-sorts the loaded list
+immediately and restores the current image and the whole selection by path
+afterwards (rows the current filter hides are skipped). The restore is
+independent per image: the current image is brought back even when it is not
+part of the selection (a Ctrl+click leaves the current index on a
+deselected row), and when there is no current image at all the current index
+lands on the topmost restored selected row — the selection is never dropped
+just because the current image cannot be found among it. The combo stores
+the enum value as item data; the display labels differ from the values
+(`'Modified'` for `'Modified time'`, `'Created'` for `'Created time'`,
+`'Image resolution'` shown as `'Resolution'`, `'Description length'` as
+`'Description'`), so the items are added one by one with `addItem` —
+`SettingsComboBox.addItems` would persist and restore the *display text*,
+which would not match the stored values. A stored value with no matching
+item falls back to `Path`.
+
+- **Keys** (`ImageListModel._build_sort_key`): case-sensitive, and the
+  image's `Path` is the tie-break of every field (two loaded images always
+  have different paths, so the order is total). `Path` = the `Path` object
+  itself (parts comparison — exactly the directory scan's `sorted()` order,
+  which the load-time fast path below relies on); `Name` = `path.name`
+  (deliberately not `casefold`'d, unlike taggui-plus); `Modified` /
+  `Created` = `st_mtime_ns` / `st_ctime_ns` (one `os.stat` per path per
+  sort pass, memoized in the key builder; a path that cannot be stat'ed
+  sorts as the oldest / smallest file); `File size` = `st_size`;
+  `Resolution` = `width * height` (0 when the dimensions are unknown);
+  `Tag count` = `len(image.tags)`; `Token count` = the CLIP token count of
+  the tags joined by the tag separator (the `tokens:` filter convention,
+  2 subtracted for BOS + newline); `Description` = `len(image.description)`.
+- **Load-time fast path**: the scan produces `Path`/`Ascending` order, so
+  `on_directory_loaded` skips the whole sort pass for the default (no keys,
+  no `sorted()` call, no identity check, no model reset). Any other
+  persisted sort is applied once at the end of the load with one
+  `beginResetModel`/`endResetModel` (the duplicate positions are fixed
+  inside it so the reset paints the final `n/k` badges, the `_path_to_row`
+  map and the in-flight thumbnail tasks are re-keyed afterwards, and the
+  position-based undo/redo history is cleared — exactly as a load or a
+  refresh does). `sort_images` (the widget's path) additionally discards
+  the sort while a load is in flight.
+- **`Token count` defers to a worker thread**: the counts are cached per
+  path together with the caption text they were computed from, so a
+  re-sort recomputes only the entries whose tags changed (no invalidation
+  at the edit sites). When a count is missing, `TokenCountTask` (the repo's
+  `QThreadPool` + registry + generation pattern) computes the missing ones
+  on `directory_load_thread_pool` and the sort is applied by
+  `on_token_counts_ready`, which emits `token_sort_ready` with a bool
+  payload: True when the re-application reordered the list (it then reset
+  the model and cleared the view's selection, so the image list restores
+  the selection it captured when the sort was requested unconditionally),
+  False otherwise (the rows stand; the restore runs only if the user did
+  not change the selection while the counts were computing). A caption the
+  tokenizer raises on is caught per caption inside the task (an uncaught
+  exception on a `QThreadPool` worker aborts the process) and cached with
+  a zero count like an empty caption, so the sort completes instead of
+  re-requesting the same captions in a loop; it is recomputed when the
+  caption text changes. A load whose
+  sort is deferred reorders after `MainWindow.on_directory_loaded` has
+  selected its pending row, so that slot arms the image list's restore via
+  `arm_pending_sort_restore` (a queued `counts_ready` can only be
+  delivered after the slot returns, so the arm always precedes it).
+  `load_directory` bumps the generation (and
+  clears the cache), so a task from the previous list is discarded. The
+  model's tokenizer is set by `MainWindow` via `set_tokenizer` (the same
+  instance as the `tokens:` filter and the tag editor counter, constructed
+  before the model); until it is set the field counts every image as zero.
+- **Refresh**: `apply_refresh_result` appends newly added files as ONE
+  batched row insertion (previously one insertion per image), rebuilds
+  `_path_to_row`, and prunes the token cache of the removed paths. With
+  the default sort the appended files stay at the end until an explicit
+  sort; otherwise `MainWindow.on_refresh_complete` re-applies the sort
+  when rows changed (a content change can move a `Resolution` /
+  `Tag count` / `Token count` / `Description` sort), and the selection
+  restore happens inside `apply_current_sort`.
+- Known limitations (taggui-plus parity): in-app tag/description edits do
+  not re-sort (the token cache's stored text makes the next explicit
+  `Token count` sort correct); "Created time" is `st_ctime` (the
+  inode-change time on Linux, not the file's origin); a sort click while a
+  load is in flight is a no-op.
+
 ### Token counting
 
 - The Stable Diffusion token counter uses the **CLIP ViT base patch32
@@ -880,6 +975,9 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   (`'Duplicates'` / `'Near Duplicates'`), `similarity_phash_max_distance`
   (6), `similarity_match_mirrored` (False), `similarity_show_ignored`
   (True) — see "Find Duplicates dialog".
+- Image list sorting (fork): `image_list_sort_by` (`'Path'` default) and
+  `image_list_sort_order` (`'Ascending'` default) — the "Sort by" row in
+  the Images pane; see "Image list sorting".
 - Resolution badge (fork): `image_list_show_resolution_badge` (True),
   `image_list_resolution_badge_font_size` (10) and
   `image_list_resolution_badge_transparency` (55) control the 'WxH'

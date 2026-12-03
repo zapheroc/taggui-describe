@@ -28,6 +28,8 @@ models.
 - Batch tag operations for renaming, deleting, and sorting tags
 - Tagging near-identical (variant) images together, with a synchronized grid preview
 - Advanced image list filtering
+- Image list sorting by path, name, file size, resolution, tag count,
+  token count, and more, in ascending or descending order
 
 ## Installation
 
@@ -471,6 +473,33 @@ evaluated first, matching images that have the tag `cat` and either the
 tag `orange` or the tag `white`.
 You can nest parentheses and operators to create arbitrarily complex filters.
 </details>
+
+## Image list sorting
+
+The `Images` pane has a **`Sort by`** row, below the `Selection mode` row,
+that reorders the image list. The combo box offers these fields:
+
+- `Path` (the default) — the file's full path
+- `Name` — the file name
+- `Modified` — the file's last modification date
+- `Created` — the file's creation date
+- `File size` — the size of the image file on disk
+- `Resolution` — the image's pixel dimensions
+- `Tag count` — the number of tags on the image
+- `Token count` — the Stable Diffusion token count of the caption (the same
+  count the token counter in the `Image Tags` pane shows)
+- `Description` — the length of the image's description
+
+The button to the right of the combo box toggles the sort direction:
+`↑` (ascending, the default) or `↓` (descending).
+Your field and direction choices are remembered, so the next folder you
+load is sorted the same way as soon as its images are in.
+
+Changing the sort re-sorts the loaded images immediately, and your current
+image and selection are put back where the new order puts them (images the
+filter is hiding are skipped). A `Token count` sort on a large folder can
+take a moment: the token counts of images that don't have one yet are
+computed in the background, and the list is sorted as soon as they are done.
 
 ## Controls
 
