@@ -554,7 +554,7 @@ class TokenCountTask(QObject, QRunnable):
     is only applied when the task's generation still matches the model's, so
     a task superseded by a newer sort or a directory load is discarded.
     """
-    counts_ready = Signal(int, list)
+    counts_ready = Signal(int, list, list)
 
     def __init__(self, generation: int, tokenizer,
                  captions: list[tuple[Path, str]], registry: set):
@@ -573,17 +573,32 @@ class TokenCountTask(QObject, QRunnable):
     def run(self):
         try:
             counts = []
+            failed = []
             for path, caption in self.captions:
-                # Subtract 2 for the start-of-text and newline tokens.
-                counts.append((path, caption,
-                               len(self.tokenizer(caption).input_ids) - 2))
-            self._notify(counts)
+                try:
+                    # Subtract 2 for the start-of-text and newline tokens.
+                    count = len(self.tokenizer(caption).input_ids) - 2
+                except Exception as exception:
+                    # A failing tokenizer must not take the sort down with
+                    # it: an uncaught exception on a QThreadPool worker
+                    # aborts the process (as the sibling tasks' per-item
+                    # guards protect against). The caption is reported to
+                    # the model, which caches it with a zero count (like an
+                    # empty caption) so the sort completes; it is
+                    # recomputed when the caption changes.
+                    print(f'Failed to count tokens for {path.name}: '
+                          f'{exception}', file=sys.stderr)
+                    failed.append((path, caption))
+                    continue
+                counts.append((path, caption, count))
+            self._notify(counts, failed)
         finally:
             self.registry.discard(self)
 
-    def _notify(self, counts: list[tuple[Path, str, int]]):
+    def _notify(self, counts: list[tuple[Path, str, int]],
+                failed: list[tuple[Path, str]]):
         try:
-            self.counts_ready.emit(self.generation, counts)
+            self.counts_ready.emit(self.generation, counts, failed)
         except RuntimeError:
             # The receiver (and therefore the image list model) has been
             # destroyed, so there is no one to notify.
@@ -1154,15 +1169,23 @@ class ImageListModel(QAbstractListModel):
         self.directory_load_thread_pool.start(task)
         return True
 
-    @Slot(int, list)
+    @Slot(int, list, list)
     def on_token_counts_ready(self, generation: int,
-                              counts: list[tuple[Path, str, int]]):
+                              counts: list[tuple[Path, str, int]],
+                              failed: list[tuple[Path, str]]):
         # The task was superseded by a newer token-count task or a
         # directory load: its counts belong to a list that is gone.
         if generation != self._token_sort_generation:
             return
         for path, caption, count in counts:
             self._token_counts[path] = (caption, count)
+        # The captions the tokenizer refused are cached with a zero count
+        # (like an empty caption) so the sort completes instead of
+        # re-requesting the same captions in a loop; they are recomputed
+        # when the caption changes (the cache keys the count by the
+        # caption text).
+        for path, caption in failed:
+            self._token_counts[path] = (caption, 0)
         # The counts the sort was waiting for are cached now: apply the
         # sort (whatever field is active; with the token field active every
         # count is cached, so it runs synchronously) and tell the image

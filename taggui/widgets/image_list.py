@@ -1422,29 +1422,44 @@ class ImageList(QDockWidget):
                                  selected_paths: set[Path]):
         """Re-select the image(s) a sort just moved, by path. Images the
         current filter hides are skipped (they have no visible row to
-        select)."""
-        if current_image_path is None:
-            return
+        select). The current image is restored even when it is not part
+        of the selection (e.g. Ctrl+clicking the current row deselects
+        it), and when there is no current image at all the current index
+        lands on the topmost restored selected row — the selection is
+        never dropped just because the current image cannot be found
+        among it."""
         source_model = self.proxy_image_list_model.sourceModel()
         proxy_model = self.proxy_image_list_model
-        current_proxy_index = None
-        selection = QItemSelection()
+        # The visible selected rows: source row -> fresh proxy index.
+        selected_rows: dict[int, QModelIndex] = {}
         for path in selected_paths:
             row = source_model.path_to_row(path)
             if row is None:
                 continue
-            proxy_index = proxy_model.mapFromSource(
-                source_model.index(row))
+            proxy_index = proxy_model.mapFromSource(source_model.index(row))
             if not proxy_index.isValid():
                 continue
-            if path == current_image_path:
-                current_proxy_index = proxy_index
-            selection.append(QItemSelectionRange(proxy_index))
+            selected_rows[row] = proxy_index
+        current_proxy_index = None
+        if current_image_path is not None:
+            row = source_model.path_to_row(current_image_path)
+            if row is not None:
+                candidate = proxy_model.mapFromSource(source_model.index(row))
+                if candidate.isValid():
+                    current_proxy_index = candidate
         if current_proxy_index is None:
-            return
-        if len(selected_paths) <= 1:
-            self.list_view.set_current_image_index(current_proxy_index)
-            return
+            if not selected_rows:
+                return
+            # No current image to restore (or its row is hidden by the
+            # current filter): fall back to the topmost selected row.
+            current_proxy_index = selected_rows[min(selected_rows)]
+        selection = QItemSelection()
+        for row in sorted(selected_rows):
+            selection.append(QItemSelectionRange(selected_rows[row]))
+        # `NoUpdate` never consults the keyboard state (unlike the view's
+        # setCurrentIndex, where a held Ctrl would add to the selection),
+        # and the ClearAndSelect that follows replaces whatever the reset
+        # left behind.
         self.list_view.selectionModel().setCurrentIndex(
             current_proxy_index,
             QItemSelectionModel.SelectionFlag.NoUpdate)

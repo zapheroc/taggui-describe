@@ -385,6 +385,10 @@ class ImageViewer(QWidget):
     def __init__(self, proxy_image_list_model: ProxyImageListModel):
         super().__init__()
         self.proxy_image_list_model = proxy_image_list_model
+        # A model reset (a directory load, a sort, ...) invalidates every
+        # stored proxy index, so the grid must be torn down with it (see
+        # _on_model_reset).
+        self.proxy_image_list_model.modelReset.connect(self._on_model_reset)
         # Full-resolution images (and grid cells) are loaded on background
         # threads so that image decoding never blocks the GUI thread (which
         # made image navigation slow with large images).
@@ -843,6 +847,21 @@ class ImageViewer(QWidget):
             return
         self._render_grid(proxy_indices, current_position, cell_cap,
                           preserve_view=True, recenter_current=True)
+
+    @Slot()
+    def _on_model_reset(self):
+        """Tear the grid down when the model is reset.
+
+        A reset invalidates every stored proxy index: one used after the
+        reset still passes `isValid()` and `model()` checks, but its
+        internal pointer dangles and dereferencing it segfaults (the proxy
+        rebuilds its row mapping). The grid keeps its indices in
+        `_grid_proxy_indices`, so a grid-cell `loaded` signal queued before
+        the reset would dereference them on delivery — instead, drop the
+        grid now. The selection sync (or a sort's selection restore)
+        re-enters it with fresh indices; a grid that was not showing is
+        left alone by `exit_grid`."""
+        self.exit_grid()
 
     def exit_grid(self):
         """Leave grid mode. The caller should then load the single image."""

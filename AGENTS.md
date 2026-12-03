@@ -27,7 +27,15 @@ does not):
   database record and are kept in sync.
 - The **PixAI Tagger** (`pixai-labs/pixai-tagger-v1.0`) alongside the WD Tagger
   as the fast "tagger" models (both vectorized — see "Performance notes").
-- A **multi-image grid preview** in the image viewer (variant grid).
+- A **multi-image grid preview** in the image viewer (variant grid). The
+  grid is torn down when the proxy model is reset (`modelReset` →
+  `exit_grid`): a reset invalidates every stored proxy index, and one used
+  after the reset still passes `isValid()`/`model()` checks but dangles —
+  dereferencing it (e.g. by a grid-cell `loaded` signal queued before the
+  reset) segfaults. The selection sync (or a sort's selection restore)
+  re-enters the grid with fresh indices; a refresh that only inserts rows
+  does not reset, so the grid survives it via the scheduled variant-group
+  resync.
 - A **Find Duplicates** dialog (`Tools` -> `Find Duplicates...`,
   `taggui/dialogs/find_duplicates_dialog.py`): a single dialog with two
   modes. **Duplicates** (default) reviews groups of byte-identical images
@@ -854,7 +862,12 @@ fields (`utils/enums.py`) plus an ascending/descending button. Both are
 persisted (`image_list_sort_by`, default `'Path'`; `image_list_sort_order`,
 default `'Ascending'`) and applied live — a change re-sorts the loaded list
 immediately and restores the current image and the whole selection by path
-afterwards (rows the current filter hides are skipped). The combo stores
+afterwards (rows the current filter hides are skipped). The restore is
+independent per image: the current image is brought back even when it is not
+part of the selection (a Ctrl+click leaves the current index on a
+deselected row), and when there is no current image at all the current index
+lands on the topmost restored selected row — the selection is never dropped
+just because the current image cannot be found among it. The combo stores
 the enum value as item data; the display labels differ from the values
 (`'Modified'` for `'Modified time'`, `'Created'` for `'Created time'`,
 `'Image resolution'` shown as `'Resolution'`, `'Description length'` as
@@ -897,7 +910,12 @@ item falls back to `Path`.
   the model and cleared the view's selection, so the image list restores
   the selection it captured when the sort was requested unconditionally),
   False otherwise (the rows stand; the restore runs only if the user did
-  not change the selection while the counts were computing). A load whose
+  not change the selection while the counts were computing). A caption the
+  tokenizer raises on is caught per caption inside the task (an uncaught
+  exception on a `QThreadPool` worker aborts the process) and cached with
+  a zero count like an empty caption, so the sort completes instead of
+  re-requesting the same captions in a loop; it is recomputed when the
+  caption text changes. A load whose
   sort is deferred reorders after `MainWindow.on_directory_loaded` has
   selected its pending row, so that slot arms the image list's restore via
   `arm_pending_sort_restore` (a queued `counts_ready` can only be

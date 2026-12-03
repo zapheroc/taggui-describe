@@ -14,7 +14,8 @@ import os
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, Qt
+from PySide6.QtCore import (QCoreApplication, QEvent, QItemSelectionModel,
+                            QModelIndex, Qt)
 
 from models.image_list_model import ImageListModel, RefreshResult
 from models.image_storage import write_caption_file
@@ -597,6 +598,57 @@ class TestTokenSort:
         assert model._token_counts == {}
         assert _names(model) == ['a.png', 'b.png', 'c.png']
 
+    def test_tokenizer_failure_keeps_the_sort_working(self, image_list_model,
+                                                      load_images, qtbot,
+                                                      tmp_path):
+        # The tokenizer raising on one caption must not escape the worker
+        # thread (an uncaught exception on a QThreadPool worker aborts the
+        # process, as the sibling tasks' per-item guards protect against)
+        # and must not stall the sort: the failing image keeps its zero
+        # count, the others sort, and the signal fires.
+        class _ExplodingTokenizer:
+            # One token per tag (plus the 2 the count's -2 removes), and a
+            # refusal of the caption containing `boom_fragment`.
+            def __init__(self, separator: str, boom_fragment: str):
+                self.separator = separator
+                self.boom_fragment = boom_fragment
+
+            def __call__(self, text: str):
+                if self.boom_fragment in text:
+                    raise RuntimeError(f'tokenizer refused {text!r}')
+
+                class _Encoding:
+                    def __init__(self, n: int):
+                        self.input_ids = list(range(n))
+
+                return _Encoding(len(text.split(self.separator)) + 2)
+
+        model = load_images(_standard_directory)
+        model.set_tokenizer(
+            _ExplodingTokenizer(model.tag_separator, 'delta'))
+        _set_sort(get_settings(), ImageListSortBy.TOKEN_COUNT.value)
+        payloads = []
+        model.token_sort_ready.connect(
+            lambda reordered: payloads.append(reordered))
+        assert model.sort_images() is False  # starts the task
+        blocker = qtbot.waitSignal(model.token_sort_ready, timeout=60_000)
+        blocker.wait()
+        # The re-application reordered (a's caption was refused and keeps
+        # its zero count, so it sorts first: a: 0, c: 1, b: 2)...
+        assert payloads == [True]
+        assert _names(model) == ['a.png', 'c.png', 'b.png']
+        # ...and the cache holds the computed counts, the refused caption
+        # with a zero count (like an empty one, so the sort completes and
+        # the caption is recomputed only when it changes)...
+        directory = tmp_path / 'images'
+        assert model._token_counts[directory / 'a.png'] == (
+            'delta, alpha, charlie', 0)
+        assert model._token_counts[directory / 'b.png'] == ('bravo, alpha',
+                                                            2)
+        assert model._token_counts[directory / 'c.png'] == ('alpha', 1)
+        # ...and the registry is clean once the task has finished running.
+        qtbot.waitUntil(lambda: not model._running_tasks, timeout=60_000)
+
 
 # --- The refresh's re-sort --------------------------------------------------------
 
@@ -804,6 +856,194 @@ class TestImageListWidget:
         # ...and the choice is persisted.
         assert (get_settings().value('image_list_sort_by', type=str)
                 == 'Tag count')
+
+    def test_sort_restore_keeps_selection_when_current_not_selected(
+            self, main_window, load_window_images, tmp_path):
+        # Ctrl+clicking the current row deselects it (the current index
+        # stays on that row): the current image is then not part of the
+        # selection, and the restore must still bring the selection back —
+        # it used to drop the whole selection because it bailed when the
+        # current image was not among the selected ones.
+        def populate(directory):
+            _seed(directory, 'a.png', ['t1', 't2'])
+            _seed(directory, 'b.png', ['t3', 't4', 't5'])
+            _seed(directory, 'c.png', ['t6'])
+
+        load_window_images(populate)
+        view = main_window.image_list.list_view
+        proxy = main_window.proxy_image_list_model
+        # Current: b (row 1); selection: a + c (b is not selected).
+        view.selectionModel().setCurrentIndex(
+            proxy.index(0, 0),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        view.selectionModel().select(
+            proxy.index(2, 0), QItemSelectionModel.SelectionFlag.Select)
+        view.selectionModel().setCurrentIndex(
+            proxy.index(1, 0), QItemSelectionModel.SelectionFlag.NoUpdate)
+        selected = {view.model().index(index.row(), 0).data(
+                        Qt.ItemDataRole.UserRole).path.name
+                    for index in view.selectedIndexes()}
+        assert selected == {'a.png', 'c.png'}
+        assert view.currentIndex().data(
+            Qt.ItemDataRole.UserRole).path.name == 'b.png'
+        # Re-sort by tag count (c: 1, a: 2, b: 3): the reorder resets the
+        # model (the selection would be lost without the restore).
+        main_window.image_list.sort_by_combo_box.setCurrentIndex(
+            main_window.image_list.sort_by_combo_box.findData(
+                ImageListSortBy.TAG_COUNT.value))
+        model = main_window.image_list_model
+        assert _names(model) == ['c.png', 'a.png', 'b.png']
+        # The selection came back (a + c), and the current image (b, not
+        # part of it) stayed current.
+        current = view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        assert current.path.name == 'b.png'
+        selected = {view.model().index(index.row(), 0).data(
+                        Qt.ItemDataRole.UserRole).path.name
+                    for index in view.selectedIndexes()}
+        assert selected == {'a.png', 'c.png'}
+
+    def test_sort_restore_without_current_index(self, main_window,
+                                                load_window_images, tmp_path):
+        # A selection with no current image (the current index was
+        # cleared): the restore must still bring the selection back,
+        # landing the current index on the topmost restored selected row.
+        def populate(directory):
+            _seed(directory, 'a.png', ['t1', 't2'])
+            _seed(directory, 'b.png', ['t3', 't4', 't5'])
+            _seed(directory, 'c.png', ['t6'])
+
+        load_window_images(populate)
+        view = main_window.image_list.list_view
+        proxy = main_window.proxy_image_list_model
+        # Selection: a + b; no current index.
+        view.selectionModel().setCurrentIndex(
+            proxy.index(0, 0),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        view.selectionModel().select(
+            proxy.index(1, 0), QItemSelectionModel.SelectionFlag.Select)
+        view.selectionModel().setCurrentIndex(
+            QModelIndex(), QItemSelectionModel.SelectionFlag.NoUpdate)
+        assert not view.currentIndex().isValid()
+        # Re-sort by tag count (c: 1, a: 2, b: 3)...
+        main_window.image_list.sort_by_combo_box.setCurrentIndex(
+            main_window.image_list.sort_by_combo_box.findData(
+                ImageListSortBy.TAG_COUNT.value))
+        model = main_window.image_list_model
+        assert _names(model) == ['c.png', 'a.png', 'b.png']
+        # The selection came back...
+        selected = {view.model().index(index.row(), 0).data(
+                        Qt.ItemDataRole.UserRole).path.name
+                    for index in view.selectedIndexes()}
+        assert selected == {'a.png', 'b.png'}
+        # ...and the current index landed on the topmost selected row (a,
+        # not c, which is not selected).
+        current = view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        assert current.path.name == 'a.png'
+
+    def test_token_sort_restore_skips_rows_hidden_by_filter(
+            self, main_window, load_window_images, tmp_path, qtbot):
+        # The deferred token sort restores the selection captured when the
+        # sort was requested: if a filter change hides one of those rows
+        # while the counts are still computing, the restore must skip the
+        # hidden row (its source row exists, but the proxy has no visible
+        # row to map it to) and still restore the visible ones.
+        def populate(directory):
+            _seed(directory, 'a.png', ['t1', 't2'])
+            _seed(directory, 'b.png', ['t3', 't4', 't5'])
+            _seed(directory, 'c.png', ['t6'])
+
+        load_window_images(populate)
+        view = main_window.image_list.list_view
+        proxy = main_window.proxy_image_list_model
+        image_list = main_window.image_list
+        # Current: a; selection: a + c.
+        view.selectionModel().setCurrentIndex(
+            proxy.index(0, 0),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        view.selectionModel().select(
+            proxy.index(2, 0), QItemSelectionModel.SelectionFlag.Select)
+        # Token count: the counts are not cached yet, so the sort is
+        # deferred and the capture (a + c) is kept for the restore...
+        image_list.sort_by_combo_box.setCurrentIndex(
+            image_list.sort_by_combo_box.findData(
+                ImageListSortBy.TOKEN_COUNT.value))
+        model = main_window.image_list_model
+        assert _names(model) == ['a.png', 'b.png', 'c.png']
+        # ...then a filter change hides c before the counts arrive. The
+        # filter resets the proxy (clearing the view's selection and
+        # selecting the first visible row), but the pending capture still
+        # holds a + c.
+        image_list.filter_line_edit.setText('NOT name:c.png')
+        assert proxy.rowCount() == 2
+        blocker = qtbot.waitSignal(model.token_sort_ready, timeout=60_000)
+        blocker.wait()
+        by_count = sorted(model.images,
+                          key=lambda image: (
+                              model._token_counts[image.path][1],
+                              image.path))
+        assert _names(model) == [image.path.name for image in by_count]
+        # The restore skipped the hidden c and brought the visible
+        # selection (a) and the current image (a) back.
+        current = view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        assert current.path.name == 'a.png'
+        selected = {view.model().index(index.row(), 0).data(
+                        Qt.ItemDataRole.UserRole).path.name
+                    for index in view.selectedIndexes()}
+        assert selected == {'a.png'}
+
+    def test_restore_with_no_visible_rows_is_a_noop(self, main_window,
+                                                     load_window_images,
+                                                     tmp_path):
+        # A restore whose rows are all invisible (the selected path is no
+        # longer in the model at all, and there is no current image) is a
+        # no-op: it selects and currents nothing.
+        load_window_images(lambda directory: [
+            _seed(directory, 'a.png'), _seed(directory, 'b.png')])
+        view = main_window.image_list.list_view
+        view.selectionModel().clearSelection()
+        view.selectionModel().setCurrentIndex(
+            QModelIndex(), QItemSelectionModel.SelectionFlag.NoUpdate)
+        main_window.image_list._restore_image_selection(
+            None, {tmp_path / 'images' / 'zz.png'})
+        assert not view.currentIndex().isValid()
+        assert len(view.selectedIndexes()) == 0
+
+    def test_refresh_with_grid_shown_reschedules_variant_group_resync(
+            self, main_window, load_window_images, tmp_path):
+        # A refresh appends its new rows with a row insertion (not a reset),
+        # so the grid survives it: the insertion schedules the deferred
+        # variant-group resync, which re-renders the grid from the current
+        # selection. (A model reset can no longer schedule it — the reset
+        # tears the grid down first.)
+        def populate(directory):
+            _seed(directory, 'a.png', ['t1'])
+            _seed(directory, 'b.png', ['t2'])
+            _seed(directory, 'c.png', ['t3'])
+
+        load_window_images(populate)
+        view = main_window.image_list.list_view
+        proxy = main_window.proxy_image_list_model
+        # Two selected images: the synchronized grid is on.
+        view.selectionModel().setCurrentIndex(
+            proxy.index(0, 0),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        view.selectionModel().select(
+            proxy.index(1, 0), QItemSelectionModel.SelectionFlag.Select)
+        assert main_window.image_viewer.is_grid_mode() is True
+        # A new file that sorts after every other row: the refresh leaves
+        # the default Path/Ascending sort alone, so the row is appended at
+        # the end (row insertion, no reset).
+        make_image(tmp_path / 'images' / 'z.png')
+        main_window.refresh_changed_image_files()
+        # Wait for the rows to be applied and for the insertion's scheduled
+        # resync to have run (the pending flag is back down).
+        _process_until(lambda:
+                       main_window.image_list_model.rowCount() == 4
+                       and not getattr(main_window,
+                                       '_is_variant_group_resync_pending',
+                                       False))
+        assert main_window.image_viewer.is_grid_mode() is True
+        assert len(main_window.image_viewer._grid_proxy_indices) == 2
 
     def test_token_sort_deferred_restores_selection(self, main_window,
                                                     load_window_images,

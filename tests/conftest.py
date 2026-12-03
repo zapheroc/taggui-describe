@@ -311,6 +311,19 @@ def main_window(qapp):
     yield window
     window.close()
     window.image_list_model.wait_for_pending_work()
+    # The image viewer has its own pool (full-resolution and grid-cell
+    # loads); it is only drained by the app's about-to-quit hook otherwise,
+    # so a test that ends mid-load (a multi-selection's grid, or the
+    # current image's decode) would otherwise dispatch the load's queued
+    # `loaded` signal after the models and the window are destroyed. A
+    # delivered signal can start a further load (the grid re-renders at a
+    # different cell size after the close and re-decodes the cells), so
+    # drain and dispatch in a bounded loop until the pool stays idle.
+    for _ in range(8):
+        window.image_viewer._wait_for_pending_work()
+        QCoreApplication.processEvents()
+        if window.image_viewer._image_load_thread_pool.waitForDone(0):
+            break
     QThreadPool.globalInstance().waitForDone(10_000)
     QCoreApplication.processEvents()
     # The models are parentless QObjects owned by the window's wrapper
