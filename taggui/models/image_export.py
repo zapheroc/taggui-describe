@@ -25,6 +25,12 @@ class ExportResult:
     skipped_text_files: int = 0
     # The (image, error message) pairs for the images that failed to export.
     failed: list[tuple[Image, str]] = field(default_factory=list)
+    # For a `move=True` export: the source image files it is now safe to
+    # delete — the successfully exported ones whose destination entry this
+    # export created or replaced. An image exported in place (the output
+    # folder is its own folder) is never listed: deleting it would remove
+    # the only copy. Empty unless `move` was true.
+    movable_sources: list[Path] = field(default_factory=list)
 
 
 def unique_name(base_name: str, used_names: set[str],
@@ -95,7 +101,7 @@ def plan_export_names(images: list[Image], destination: Path,
         name = unique_name(image.path.name, used_names)
         used_names.add(name.casefold())
         destination_path = destination / name
-        same_location = image.path.resolve() == destination_path.resolve()
+        same_location = is_in_place(image.path, destination_path)
         if not same_location:
             if name.casefold() in existing_names:
                 overrides.append(name)
@@ -109,12 +115,27 @@ def plan_export_names(images: list[Image], destination: Path,
 
 
 def _export_image_file(source: Path, destination: Path,
-                       mode: ExportMode) -> None:
-    """Copy, symlink, or hard link `source` to `destination`."""
-    if source.resolve() == destination.resolve():
+                       mode: ExportMode, move: bool = False) -> bool:
+    """Copy, symlink, or hard link `source` to `destination`.
+
+    Returns whether the destination entry was created or replaced — in that
+    case `source` can be deleted without losing the data (see
+    `export_images` with `move=True`). An image exported in place (the
+    destination is its own file) returns False: nothing was done.
+
+    When `move` is true the caller is going to delete `source` right after
+    this returns, so the destination must be able to stand on its own:
+    a symlink to `source` would dangle. A source that is itself a symlink is
+    exported as a link in symlink mode (only the link is deleted; its target
+    — which holds the data — is untouched), and in hard link mode it is
+    linked through its target: the destination is a hard link of the target
+    file, and a dangling symlink fails (there is no data to link).
+    """
+    if is_in_place(source, destination):
         # The image is already at the destination (the export folder is the
-        # source folder); copying it onto itself would fail.
-        return
+        # source folder, even reached through a symlinked folder alias);
+        # copying it onto itself would fail.
+        return False
     if destination.is_dir():
         # `shutil.copy` would silently copy into a directory that has the
         # same name instead of failing; reject it explicitly so that the
@@ -129,24 +150,78 @@ def _export_image_file(source: Path, destination: Path,
     if mode == ExportMode.COPY:
         shutil.copy(source, destination)
     elif mode == ExportMode.SYMLINK:
-        # Always write an absolute link so the link works regardless of
-        # where the export folder (or the source) is later moved.
-        destination.symlink_to(source.resolve())
+        if move and not source.is_symlink():
+            # The caller is about to delete `source`, and a symlink cannot
+            # own the data: exporting a link would leave a dangling one.
+            # Export a real copy instead so the move is clean.
+            shutil.copy(source, destination)
+        else:
+            # Always write an absolute link so the link works regardless of
+            # where the export folder (or the source) is later moved.
+            destination.symlink_to(source.resolve())
     elif mode == ExportMode.HARDLINK:
-        os.link(source, destination)
+        # Link the target, not the link: `link(2)` follows a symlink on some
+        # platforms (Windows) but hard links the link *itself* on others
+        # (Linux) — resolving first links the data on every platform, and a
+        # dangling symlink fails here (there is no data to link) instead of
+        # exporting a broken link.
+        os.link(source.resolve(), destination)
     else:
         raise ValueError(f'Unknown export mode: {mode!r}')
+    return True
+
+
+def is_in_place(source: Path, destination: Path) -> bool:
+    """
+    Whether `destination` is `source`'s own file location — the same
+    directory entry, spelled the same way or reached through a
+    differently-spelled path (e.g. the output folder is the source folder
+    seen through a symlinked directory). Exporting in place writes nothing
+    (the image is the only copy) and its source must never be removed.
+
+    Two checks, because neither alone is sufficient:
+    - the same spelling (a normalized absolute path) is the same name;
+    - `lstat` (which does not follow the final symlink) has the same
+      (device, inode): the same directory entry reached through a different
+      spelling, or a hard link of the source that existed before the export
+      — treated as in place as well (conservative: the source is left
+      alone).
+    A *separate* link to the same file — for example a previous symlink
+    export into the output folder — has its own (device, inode) and is *not*
+    in place: the export replaces the destination there, and the source can
+    be removed. A destination that does not (yet) exist is not in place.
+    """
+    if (os.path.normcase(os.path.abspath(str(source)))
+            == os.path.normcase(os.path.abspath(str(destination)))):
+        return True
+    try:
+        source_stat = os.lstat(source)
+        destination_stat = os.lstat(destination)
+    except OSError:
+        return False
+    return ((source_stat.st_dev, source_stat.st_ino)
+            == (destination_stat.st_dev, destination_stat.st_ino))
 
 
 def export_images(images: list[Image], tag_separator: str, destination: Path,
                   mode: ExportMode | str = ExportMode.COPY,
-                  write_text_files: bool = True) -> ExportResult:
+                  write_text_files: bool = True,
+                  move: bool = False) -> ExportResult:
     """
     Export the given images (in input order) to the flat `destination`
     folder: each image is copied, symlinked, or hard linked according to
     `mode`, and — when `write_text_files` is true — an image with tags or a
     description gets a caption file written next to its exported copy, in
     the standard format.
+
+    When `move` is true the caller intends to delete each source afterwards,
+    so a symlink export of a regular file becomes a real copy (a symlink
+    cannot own the data and would dangle once the source is gone). Which
+    sources a move may delete is reported in `result.movable_sources`: the
+    successfully exported images whose destination this export created or
+    replaced. An image exported in place is never listed (it is the only
+    copy), and a failed export keeps its source. Deleting the sources is the
+    caller's responsibility and must use a recoverable delete.
 
     The destination folder is created if it does not exist; a failure to
     create it raises `OSError`. Failures on individual images do not stop
@@ -162,7 +237,8 @@ def export_images(images: list[Image], tag_separator: str, destination: Path,
     result = ExportResult()
     for image, destination_path in planned:
         try:
-            _export_image_file(image.path, destination_path, mode)
+            created = _export_image_file(image.path, destination_path,
+                                         mode, move)
             if write_text_files:
                 if image.tags or image.description:
                     text_file_path = write_caption_file(
@@ -174,6 +250,11 @@ def export_images(images: list[Image], tag_separator: str, destination: Path,
             # Only an image whose image file *and* caption file (if it has
             # tags or a description) were written counts as exported.
             result.exported_images.append(destination_path)
+            # The source can be deleted only because this export created or
+            # replaced the destination entry: a failed export and an image
+            # exported in place are never listed.
+            if move and created:
+                result.movable_sources.append(image.path)
         except OSError as exception:
             result.failed.append((image, str(exception)))
     return result
