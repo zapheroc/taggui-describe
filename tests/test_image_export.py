@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from models.image_export import (ExportMode, ExportResult, export_images,
-                                 list_existing_names, plan_export_names,
-                                 unique_name)
+                                 is_in_place, list_existing_names,
+                                 plan_export_names, unique_name)
 from utils.image import Image
 
 from tests.helpers import make_image
@@ -236,6 +236,7 @@ def test_export_result_defaults():
     assert result.written_text_files == []
     assert result.skipped_text_files == 0
     assert result.failed == []
+    assert result.movable_sources == []
 
 
 def test_export_image_in_the_destination_folder_keeps_its_file(tmp_path):
@@ -247,3 +248,243 @@ def test_export_image_in_the_destination_folder_keeps_its_file(tmp_path):
     assert result.failed == []
     assert result.exported_images == [tmp_path / 'out' / 'cat.jpg']
     assert (tmp_path / 'out' / 'cat.txt').read_text() == 't\n\n'
+
+
+# --- move (symlink fallback) ---------------------------------------------------------
+
+def test_export_symlink_move_regular_file_is_a_real_copy(tmp_path):
+    # A move deletes the source afterwards, and a symlink cannot own the
+    # data: a regular source must be exported as a real copy, not a link
+    # that would dangle.
+    source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
+    image = _image(source, tags=['t'])
+    result = export_images([image], ', ', tmp_path / 'out',
+                           mode=ExportMode.SYMLINK, move=True)
+    destination = tmp_path / 'out' / 'cat.jpg'
+    assert result.failed == []
+    assert not destination.is_symlink()
+    assert destination.is_file()
+    assert destination.read_bytes() == source.read_bytes()
+
+
+def test_export_symlink_move_symlink_source_stays_a_link(tmp_path):
+    # A source that is itself a symlink is exported as a link: only the
+    # link is removed by the move, its target (the data) is untouched.
+    target = make_image(tmp_path / 'real' / 'cat.jpg', random=False)
+    source = tmp_path / 'src' / 'cat.jpg'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target, source)
+    image = _image(source)
+    result = export_images([image], ', ', tmp_path / 'out',
+                           mode=ExportMode.SYMLINK, move=True)
+    link = tmp_path / 'out' / 'cat.jpg'
+    assert result.failed == []
+    assert link.is_symlink()
+    assert link.resolve() == target.resolve()
+    assert target.is_file()
+
+
+def test_export_symlink_without_move_regular_file_is_a_link(tmp_path):
+    # Control: without a move a symlink export links the (regular) source,
+    # as before.
+    source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
+    image = _image(source)
+    result = export_images([image], ', ', tmp_path / 'out',
+                           mode=ExportMode.SYMLINK)
+    link = tmp_path / 'out' / 'cat.jpg'
+    assert result.failed == []
+    assert link.is_symlink()
+    assert link.resolve() == source.resolve()
+
+
+def test_export_copy_move_is_a_real_copy(tmp_path):
+    source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
+    image = _image(source)
+    result = export_images([image], ', ', tmp_path / 'out',
+                           mode=ExportMode.COPY, move=True)
+    destination = tmp_path / 'out' / 'cat.jpg'
+    assert result.failed == []
+    assert not destination.is_symlink()
+    assert destination.read_bytes() == source.read_bytes()
+
+
+def test_export_hardlink_move_shares_the_inode(tmp_path):
+    source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
+    image = _image(source)
+    result = export_images([image], ', ', tmp_path / 'out',
+                           mode=ExportMode.HARDLINK, move=True)
+    destination = tmp_path / 'out' / 'cat.jpg'
+    assert result.failed == []
+    assert os.stat(destination).st_ino == os.stat(source).st_ino
+
+
+def test_export_hardlink_move_symlink_source_links_the_target(tmp_path):
+    # A symlink source is hard linked *through* its target: the destination
+    # is a hard link of the data file (not a second name for the link, as
+    # `link(2)` would create on Linux), and the source link — not the
+    # target — is what the move removes.
+    target = make_image(tmp_path / 'real' / 'cat.jpg', random=False)
+    source = tmp_path / 'src' / 'cat.jpg'
+    source.parent.mkdir(parents=True)
+    os.symlink(target, source)
+    result = export_images([_image(source)], ', ', tmp_path / 'out',
+                           mode=ExportMode.HARDLINK, move=True)
+    destination = tmp_path / 'out' / 'cat.jpg'
+    assert result.failed == []
+    assert not destination.is_symlink()
+    assert destination.is_file()
+    assert os.stat(destination).st_ino == os.stat(target).st_ino
+    assert os.lstat(destination).st_ino != os.lstat(source).st_ino
+    assert result.movable_sources == [source]
+    # The target (the data) is untouched.
+    assert target.is_file()
+
+
+def test_export_hardlink_move_a_dangling_symlink_fails(tmp_path):
+    # A dangling symlink has no data to link: the image fails, and a failed
+    # export keeps its original (it is never listed as movable).
+    source = tmp_path / 'src' / 'cat.jpg'
+    source.parent.mkdir(parents=True)
+    os.symlink(tmp_path / 'src' / 'missing.jpg', source)
+    result = export_images([_image(source)], ', ', tmp_path / 'out',
+                           mode=ExportMode.HARDLINK, move=True)
+    assert len(result.failed) == 1
+    assert result.failed[0][0].path == source
+    assert result.exported_images == []
+    assert result.movable_sources == []
+    assert source.is_symlink()
+
+
+# --- is_in_place ---------------------------------------------------------------------
+
+def test_is_in_place_with_the_same_spelling(tmp_path):
+    source = tmp_path / 'a' / 'cat.jpg'
+    source.parent.mkdir(parents=True)
+    assert is_in_place(source, source)
+    assert is_in_place(source, tmp_path / 'a' / '.' / 'cat.jpg')
+
+
+def test_is_in_place_through_a_directory_alias(tmp_path):
+    # The same file reached through a symlinked directory is the same
+    # location (the source must not be "moved" onto itself).
+    source = tmp_path / 'data' / 'images' / 'a.png'
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b'x')
+    (tmp_path / 'link').symlink_to(
+        tmp_path / 'data', target_is_directory=True)
+    assert is_in_place(source, tmp_path / 'link' / 'images' / 'a.png')
+
+
+def test_is_in_place_a_distinct_link_to_the_same_file_is_not_in_place(tmp_path):
+    # A separate directory entry that points at the same target (for
+    # example a previous symlink export into the output folder) is *not*
+    # the source's own location: the export replaces it, and the source can
+    # be removed.
+    target = tmp_path / 'real' / 'cat.png'
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b'x')
+    source = tmp_path / 'images' / 'cat.png'
+    source.parent.mkdir(parents=True)
+    os.symlink(target, source)
+    other = tmp_path / 'out' / 'cat.png'
+    other.parent.mkdir(parents=True)
+    os.symlink(target, other)
+    assert not is_in_place(source, other)
+
+
+def test_is_in_place_a_missing_destination_is_not_in_place(tmp_path):
+    source = tmp_path / 'a' / 'cat.jpg'
+    source.parent.mkdir(parents=True)
+    assert not is_in_place(source, tmp_path / 'out' / 'cat.jpg')
+
+
+# --- movable_sources (the sources a move export may delete) -------------------------
+
+def test_movable_sources_lists_only_the_exported(tmp_path):
+    good = make_image(tmp_path / 'a' / 'good.jpg', random=False)
+    bad = make_image(tmp_path / 'b' / 'bad.jpg', random=False)
+    destination = tmp_path / 'out'
+    destination.mkdir()
+    (destination / 'bad.jpg').mkdir()  # a directory blocks 'bad.jpg'
+    result = export_images(
+        [_image(good, tags=['x']), _image(bad, tags=['y'])],
+        ', ', destination, move=True)
+    # Only `good` was exported (its destination was created); `bad` failed.
+    assert result.movable_sources == [good]
+
+
+def test_movable_sources_excludes_an_in_place_image(tmp_path):
+    # An image whose folder is the output folder is exported in place and
+    # must never be removed: it is the only copy.
+    in_place = make_image(tmp_path / 'out' / 'cat.jpg', random=False)
+    other = make_image(tmp_path / 'src' / 'other.jpg', random=False)
+    result = export_images(
+        [_image(in_place, tags=['t']), _image(other, tags=['t'])],
+        ', ', tmp_path / 'out', move=True)
+    assert result.movable_sources == [other]
+
+
+def test_movable_sources_excludes_an_in_place_image_reached_through_an_alias(
+        tmp_path):
+    # The output folder is the source folder seen through a symlinked
+    # directory: the destination is the source's own file, so it must never
+    # be removed (it is the only copy).
+    source = make_image(tmp_path / 'data' / 'images' / 'a.png', random=False)
+    (tmp_path / 'link').symlink_to(
+        tmp_path / 'data', target_is_directory=True)
+    result = export_images([_image(source)], ', ',
+                           tmp_path / 'link' / 'images', move=True)
+    assert result.failed == []
+    assert result.exported_images == [tmp_path / 'link' / 'images' / 'a.png']
+    assert result.movable_sources == []
+    # The export wrote nothing: the file is untouched.
+    assert source.is_file()
+
+
+def test_movable_sources_a_symlink_source_is_movable(tmp_path):
+    # The destination is a separate link to the source's target: removing
+    # the source link leaves the destination (and the data) intact.
+    target = make_image(tmp_path / 'real' / 'cat.jpg', random=False)
+    source = tmp_path / 'src' / 'cat.jpg'
+    source.parent.mkdir(parents=True)
+    os.symlink(target, source)
+    result = export_images([_image(source)], ', ', tmp_path / 'out',
+                           mode=ExportMode.SYMLINK, move=True)
+    assert result.movable_sources == [source]
+
+
+def test_movable_sources_a_hardlink_destination_is_movable(tmp_path):
+    # The destination is a new *name* for the source's inode: removing the
+    # source's name keeps the data reachable through the destination.
+    source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
+    result = export_images([_image(source)], ', ', tmp_path / 'out',
+                           mode=ExportMode.HARDLINK, move=True)
+    assert result.movable_sources == [source]
+
+
+def test_movable_sources_a_preexisting_link_is_replaced_and_movable(tmp_path):
+    # Re-exporting into an output folder that already holds a link to the
+    # same target: the existing entry is replaced (and listed as an
+    # override), so the source is moved.
+    target = make_image(tmp_path / 'real' / 'cat.jpg', random=False)
+    source = tmp_path / 'src' / 'cat.jpg'
+    source.parent.mkdir(parents=True)
+    os.symlink(target, source)
+    output = tmp_path / 'out'
+    output.mkdir()
+    os.symlink(target, output / 'cat.jpg')
+    image = _image(source)
+    _planned, overrides = plan_export_names([image], output)
+    assert overrides == ['cat.jpg']
+    result = export_images([image], ', ', output,
+                           mode=ExportMode.SYMLINK, move=True)
+    assert result.movable_sources == [source]
+    link = output / 'cat.jpg'
+    assert link.is_symlink()
+    assert link.resolve() == target.resolve()
+
+
+def test_movable_sources_empty_when_move_is_off(tmp_path):
+    source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
+    result = export_images([_image(source)], ', ', tmp_path / 'out')
+    assert result.movable_sources == []

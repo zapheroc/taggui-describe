@@ -665,6 +665,24 @@ This is useful for sharing a dataset with someone who does not use TagGUI.
   `Selected images`.
 - **Image files** — how the image files themselves are placed in the output
   folder: `Copy` (the default), `Symlink`, or `Hard link`.
+- **Move images** — unchecked by default. When checked, each original is
+  removed from its current folder to the Recycle Bin after the export, so it
+  can be recovered. A confirmation warning is shown before the originals are
+  deleted.
+  - The original is only removed if the export succeeded; a failed export
+    keeps it.
+  - An image exported into its own folder is never removed — it is the only
+    copy. The same is true when the output folder is that folder reached
+    through a symlinked directory.
+  - `Copy`: the output folder gets a copy of the data, and the original is
+    removed.
+  - `Symlink`: a regular file is exported as a real copy, since a link would
+    dangle once the original is gone. A source that is itself a symlink is
+    still exported as a link — only the link is removed, its target is
+    untouched.
+  - `Hard link`: the output folder gets a hard link of the data. A source
+    that is a symlink is linked through its target, so only the link is
+    removed; a broken symlink fails the export and keeps its original.
 - **Output folder** — where to export to (choose one with `Browse...`).
 - **Write tags to text files** — checked by default: each exported image gets
   its tags and description written to a `.txt` file next to it.

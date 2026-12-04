@@ -911,7 +911,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def show_export_images_dialog(self):
         export_images_dialog = ExportImagesDialog(
-            parent=self, image_list_model=self.image_list_model)
+            parent=self, image_list_model=self.image_list_model,
+            reload_callback=self.reload_directory)
         export_images_dialog.exec()
 
     @Slot()
