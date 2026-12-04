@@ -30,6 +30,9 @@ models.
 - Advanced image list filtering
 - Image list sorting by path, name, file size, resolution, tag count,
   token count, and more, in ascending or descending order
+- Loading large folders in the background with a progress bar, so the image
+  list fills in while you wait
+- An optional `WxH` resolution badge on each thumbnail in the image list
 
 ## Installation
 
@@ -127,6 +130,14 @@ button in the center of the window (or `File` -> `Load Directory`).
 By default, tags and descriptions are loaded from, and saved to, a local
 SQLite database (see [Tag and description storage](#tag-and-description-storage)).
 You can also store them in `.txt` files next to the images instead.
+
+When you load (or reload) a folder, its images load in the background in
+chunks rather than all at once. While a load is in flight, a progress bar
+appears under the `Selection mode` row in the `Images` pane: indeterminate
+while the file list is being scanned, then a running count of the images
+loaded, for example `1,200 / 5,000 images loaded (24%)`. The list fills in
+row by row as each chunk finishes, so you can start browsing and tagging as
+soon as the first images arrive.
 
 ### Image Description
 
@@ -500,6 +511,24 @@ image and selection are put back where the new order puts them (images the
 filter is hiding are skipped). A `Token count` sort on a large folder can
 take a moment: the token counts of images that don't have one yet are
 computed in the background, and the list is sorted as soon as they are done.
+
+## Resolution badge
+
+Each thumbnail in the `Images` pane can show a small **`WxH`** label — the
+image's pixel dimensions, for example `1024x576` — in its bottom-left corner
+on a rounded, semi-transparent dark background, so you can spot
+low-resolution images at a glance. The badge is shown by default and is
+skipped for images whose size is not known yet or that have no thumbnail.
+
+The badge's appearance is adjusted in `File` -> `Settings`, and the changes
+are applied immediately (no restart is needed):
+
+- **`Show resolution badge`** (on by default) — turns the badge on or off.
+- **`Resolution badge text size (pt)`** — the size of the badge text
+  (default `10`).
+- **`Resolution badge background transparency (%)`** — how see-through the
+  badge's background is (default `55`; `0` is fully solid, `100` is
+  invisible).
 
 ## Controls
 
