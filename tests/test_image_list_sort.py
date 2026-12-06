@@ -23,6 +23,7 @@ from models.proxy_image_list_model import ProxyImageListModel
 from utils.enums import ImageListSortBy, SortOrder
 from utils.image import Image
 from utils.settings import get_settings, get_tag_separator
+from utils.thumbnail_generation import ThumbnailGenerationTask
 
 from tests.helpers import make_duplicate, make_image
 
@@ -430,6 +431,34 @@ class TestReorder:
         assert model.path_to_row(directory / 'b.png') == 2
         # ...and the in-flight thumbnail tasks are re-keyed.
         assert model.thumbnail_generation == old_thumbnail_generation + 1
+
+    def test_reorder_restarts_stalled_thumbnail_generation(
+            self, image_list_model, load_images, monkeypatch):
+        # Regression (M1): the reorder used to discard the in-flight
+        # thumbnail pass (the generation bump) without restarting it — a
+        # row whose thumbnail had not finished generating at sort time
+        # stayed thumbnail-less forever (and a refresh's full pass,
+        # started just before a re-sort, was invalidated without being
+        # restarted).
+        # Stall every thumbnail task: it runs, emits nothing, and never
+        # leaves the registry (the real `run`'s cleanup never runs).
+        monkeypatch.setattr(ThumbnailGenerationTask, 'run',
+                            lambda self: None)
+
+        model = load_images(_standard_directory)  # a: 3 tags, b: 2, c: 1
+        # The load's own thumbnail passes (the per-chunk start plus the
+        # full pass at load end) are all stalled: none completed, and none
+        # left the registry.
+        stalled = len(model._running_tasks)
+        assert stalled > 0
+        assert all(image.thumbnail is None for image in model.images)
+
+        _set_sort(get_settings(), ImageListSortBy.TAG_COUNT.value)
+        assert model.sort_images() is True
+        assert _names(model) == ['c.png', 'b.png', 'a.png']
+        # The reorder discarded the stalled pass AND started a fresh one
+        # for every row that still lacks a thumbnail (all of them).
+        assert len(model._running_tasks) == stalled + len(model.images)
 
     def test_sort_during_load_is_discarded(self, image_list_model,
                                            load_images):

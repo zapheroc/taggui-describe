@@ -423,6 +423,122 @@ def test_flush_counter_view_on_every_interaction(load_window_images,
     assert len(resets) == before + 1
 
 
+def test_filter_selection_change_with_pending_deferred_reset(load_window_images,
+                                                             qtbot):
+    # Regression (C1): a keyboard-style selection change while a deferred
+    # view reset is pending used to flush FIRST (resetting the model, which
+    # invalidates the selection's indexes — a pre-reset index still passes
+    # `isValid()` but `data()` on it segfaults) and only then read the tag
+    # from the stale index. The tag must be captured before the flush: it
+    # is the one the user actually had selected (the reset rebuilds the
+    # same rows, so the string stays valid).
+    window = _load_standard_window(load_window_images)
+    counter = window.tag_counter_model
+    tag_view = window.all_tags_editor.all_tags_list
+
+    # Simulate a captioning run: the next counter reset is deferred and
+    # pending (the view still shows zeta, alpha, mid).
+    counter.defer_view_reset = True
+    try:
+        counter.apply_tag_delta(['zeta'], [])
+        assert counter._view_reset_pending is True
+        assert _tag_rows(window) == ['zeta', 'alpha', 'mid']
+
+        emitted = []
+        tag_view.image_list_filter_requested.connect(
+            lambda tag: emitted.append(tag))
+
+        # The selection model's signal — what an arrow-key move delivers —
+        # with a pending reset: pre-fix this segfaulted the process.
+        _select_tag_rows(window, [1])  # 'alpha' in the pre-reset view
+
+        assert emitted == ['alpha']
+        assert counter._view_reset_pending is False
+        # The window wiring built the image filter from the captured tag.
+        assert window.image_list.filter_line_edit.text() == 'tag:"alpha"'
+    finally:
+        counter.defer_view_reset = False
+
+
+def test_delete_key_with_pending_deferred_reset(load_window_images, qtbot,
+                                                 monkeypatch):
+    # Regression (m1): a Delete press while a deferred view reset is
+    # pending used to flush FIRST — the reset cleared the view's
+    # selection, so `selectedIndices()` came back empty and the press was
+    # silently swallowed. The selection's data is the one the user actually
+    # had selected (the reset rebuilds the same rows, so the string stays
+    # valid), and the pre-reset indexes are invalidated by the reset
+    # anyway, so it is captured before the flush.
+    window = _load_standard_window(load_window_images)
+    counter = window.tag_counter_model
+    tag_view = window.all_tags_editor.all_tags_list
+    questions = _record_confirmations(all_tags_editor_module, monkeypatch)
+
+    flushes = []
+    original_flush = counter.flush_view_reset
+
+    def _flush():
+        flushes.append(1)
+        return original_flush()
+
+    monkeypatch.setattr(counter, 'flush_view_reset', _flush)
+
+    emitted = []
+    tag_view.tags_deletion_requested.connect(
+        lambda tags: emitted.append(tags))
+    _select_tag_rows(window, [0])  # 'zeta'; the FILTER handler flushed
+    # (nothing was pending then) and set the image filter.
+
+    # A captioning run starts and its first update is deferred: the view
+    # still shows the pre-reset rows, the selection still refers to them.
+    counter.defer_view_reset = True
+    try:
+        counter.apply_tag_delta(['zeta'], [])
+        assert counter._view_reset_pending is True
+        flushes_before = len(flushes)
+
+        qtbot.keyClick(tag_view, Qt.Key.Key_Delete)
+
+        # The press is not swallowed: the selected tag is captured from
+        # the pre-reset selection (the count is the live one — the counter
+        # already holds the deferred delta), the press's own flush applied
+        # the pending reset, the dialog was asked, and the deletion went
+        # through (the window handler's recount defers a new reset, so the
+        # pending flag is checked through the flush count instead).
+        assert len(flushes) == flushes_before + 1
+        assert questions == [('Delete Tag',
+                              'Delete 2 instances of tag "zeta"?')]
+        assert emitted == [['zeta']]
+    finally:
+        counter.defer_view_reset = False
+
+
+def test_copy_selected_tags_with_pending_deferred_reset(load_window_images):
+    # Regression (m2): "Copy selected tags" while a deferred view reset is
+    # pending used to flush FIRST — the reset cleared the selection, so
+    # nothing was "copied" and the method returned False, making the
+    # caller fall back to copying the selected IMAGES' tags (the wrong
+    # payload, with no warning). The tags are captured before the flush.
+    window = _load_standard_window(load_window_images)
+    counter = window.tag_counter_model
+    tag_view = window.all_tags_editor.all_tags_list
+    clipboard = QApplication.clipboard()
+
+    _select_tag_rows(window, [0])  # 'zeta'
+    counter.defer_view_reset = True
+    try:
+        counter.apply_tag_delta(['zeta'], [])
+        assert counter._view_reset_pending is True
+
+        assert tag_view.copy_selected_tags_to_clipboard() is True
+        # The selected TAG, not the selected images' tags (the fallback's
+        # payload) — and the pending reset is applied.
+        assert clipboard.text() == 'zeta'
+        assert counter._view_reset_pending is False
+    finally:
+        counter.defer_view_reset = False
+
+
 # --- Clear image list filter button -----------------------------------------------------
 
 def test_clear_filter_button(load_window_images):

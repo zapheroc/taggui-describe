@@ -93,12 +93,33 @@ def test_plan_keeps_the_name_when_it_overrides_an_existing_file(tmp_path):
     destination = tmp_path / 'out'
     destination.mkdir()
     (destination / 'cat.jpg').write_bytes(b'old')
-    (destination / 'cat.txt').write_bytes(b'old')
     image = _image(tmp_path / 'src' / 'cat.jpg', tags=['t'])
     planned, overrides = plan_export_names([image], destination)
     assert planned[0][1].name == 'cat.jpg'
-    # The image file and its caption file are both overridden.
-    assert overrides == ['cat.jpg', 'cat.txt']
+    # The image file is overridden (the user confirms replacing it).
+    assert overrides == ['cat.jpg']
+
+
+def test_plan_renames_instead_of_overwriting_a_caption(tmp_path):
+    # Accepted behavior change (M3): a pre-existing `cat.txt` in the
+    # destination used to be listed in the overrides and silently replaced
+    # by the exported image's caption. The caption is now never
+    # overwritten: the image is renamed instead (like
+    # `move_images_to_folder`).
+    destination = tmp_path / 'out'
+    destination.mkdir()
+    (destination / 'cat.jpg').write_bytes(b'old')
+    (destination / 'cat.txt').write_bytes(b'old')
+    source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
+    image = _image(source, tags=['t'])
+    planned, overrides = plan_export_names([image], destination)
+    assert planned[0][1].name == 'cat_1.jpg'
+    assert overrides == []
+    # The pre-existing caption stays untouched after the export.
+    result = export_images([image], ', ', destination)
+    assert result.failed == []
+    assert (destination / 'cat.txt').read_bytes() == b'old'
+    assert (destination / 'cat_1.txt').is_file()
 
 
 def test_plan_override_check_is_case_insensitive(tmp_path):
@@ -110,14 +131,56 @@ def test_plan_override_check_is_case_insensitive(tmp_path):
     assert overrides == ['cat.jpg']
 
 
-def test_plan_skips_caption_overrides_when_no_text_files(tmp_path):
+def test_plan_avoids_a_preexisting_caption_even_without_text_files(tmp_path):
+    # Regression (m9): with `write_text_files` off, an exported `cat.jpg`
+    # would sit next to the destination's foreign `cat.txt` and silently
+    # adopt it on the next load in text-file mode. The stem is forbidden
+    # regardless of the flag, so the image is renamed instead — and no
+    # override warning is raised for a text file.
     destination = tmp_path / 'out'
     destination.mkdir()
     (destination / 'cat.txt').write_bytes(b'old')
     image = _image(tmp_path / 'src' / 'cat.jpg')
-    _planned, overrides = plan_export_names(
+    planned, overrides = plan_export_names(
         [image], destination, write_text_files=False)
+    assert planned[0][1].name == 'cat_1.jpg'
     assert overrides == []
+
+
+def test_plan_avoids_a_preexisting_caption_for_an_untagged_image(tmp_path):
+    # Regression (n5): an untagged image writes no caption file, so the old
+    # plan warned (in `overrides`) about a `cat.txt` overwrite that never
+    # happens. The rename is the only outcome; no warning either way.
+    destination = tmp_path / 'out'
+    destination.mkdir()
+    (destination / 'cat.txt').write_bytes(b'old')
+    image = _image(tmp_path / 'src' / 'cat.jpg')
+    planned, overrides = plan_export_names([image], destination)
+    assert planned[0][1].name == 'cat_1.jpg'
+    assert overrides == []
+
+
+def test_plan_same_stem_different_extension_gets_distinct_captions(tmp_path):
+    # Regression (M3): two same-stem images with different extensions and
+    # source folders used to keep both names and both write `cat.txt`, the
+    # second silently overwriting the first (last-writer-wins). The second
+    # must be renamed so every caption lands on its own file.
+    first_source = make_image(tmp_path / 'a' / 'cat.jpg')
+    second_source = make_image(tmp_path / 'b' / 'cat.png')
+    first = _image(first_source, tags=['a tags'])
+    second = _image(second_source, tags=['b tags'])
+    planned, overrides = plan_export_names(
+        [first, second], tmp_path / 'out')
+    stems = [path.stem for _image, path in planned]
+    assert stems == ['cat', 'cat_1']
+    assert overrides == []
+    # And the export really writes two distinct caption files.
+    destination = tmp_path / 'out'
+    result = export_images([first, second], ', ', destination)
+    assert result.failed == []
+    assert len(set(result.written_text_files)) == 2
+    assert 'a tags' in (destination / 'cat.txt').read_text()
+    assert 'b tags' in (destination / 'cat_1.txt').read_text()
 
 
 def test_plan_image_already_in_destination_is_not_an_override(tmp_path):
@@ -172,6 +235,26 @@ def test_export_symlink(tmp_path):
     assert result.failed == []
     assert link.is_symlink()
     assert link.resolve() == source.resolve()
+
+
+def test_export_symlink_of_a_vanished_source_is_a_failure(tmp_path):
+    # Regression (m8): a source that vanished between the load and the
+    # export was exported as a DANGLING SYMLINK and reported as success —
+    # a non-strict `resolve()` succeeds for a missing path, and `symlink_to`
+    # happily links to the missing target (unlike copy and hard link, whose
+    # syscalls fail on a missing source). A vanished source must land in
+    # `result.failed`.
+    source = make_image(tmp_path / 'gone.png')
+    source.unlink()
+    image = _image(source, tags=['t'], description='d')
+    result = export_images([image], ', ', tmp_path / 'out',
+                           mode=ExportMode.SYMLINK)
+    assert len(result.failed) == 1
+    assert result.failed[0][0].path == source
+    assert 'no longer exists' in result.failed[0][1]
+    assert not result.exported_images
+    link = tmp_path / 'out' / 'gone.png'
+    assert not link.exists() and not link.is_symlink()
 
 
 def test_export_hardlink_shares_the_inode(tmp_path):

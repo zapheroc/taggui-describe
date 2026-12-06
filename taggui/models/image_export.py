@@ -83,33 +83,56 @@ def plan_export_names(images: list[Image], destination: Path,
     `cat_1.jpg`, ...) so that no two exports share a name.
 
     Returns a list of (image, destination image path) pairs in input order,
-    and the names of the files already in `destination` that the plan will
-    overwrite (image files and, when `write_text_files` is true, the caption
-    files).
+    and the names of the IMAGE files already in `destination` that the plan
+    will overwrite. Caption files are never overwritten: an image is never
+    planned under a stem whose caption file is already in `destination` (or
+    claimed by an earlier image of this batch), so it is renamed instead
+    (consistent with `move_images_to_folder`'s never-overwrite).
 
-    Renaming only happens when two images in the export set collide: an
-    exported image that matches a file already in `destination` keeps its
-    name (it is listed in the overrides, and the user confirms replacing
-    it). Name comparisons are case-insensitive so that `Cat.jpg` and
-    `cat.jpg` do not collide on case-insensitive file systems.
+    Renaming only happens when two images in the export set collide, or
+    when an image would be placed next to a caption file it would silently
+    adopt: an exported image that matches a file already in `destination`
+    keeps its name (it is listed in the overrides, and the user confirms
+    replacing it). Name comparisons are case-insensitive so that `Cat.jpg`
+    and `cat.jpg` do not collide on case-insensitive file systems.
     """
     existing_names = list_existing_names(destination)
+    # Stems (casefolded, like `existing_names`) of the caption files already
+    # in `destination`: no image may be planned under one of them, whatever
+    # its number — its caption file would sit next to the existing one and,
+    # in text-file mode, the image would silently adopt the foreign caption
+    # (this applies even with `write_text_files` off).
+    existing_caption_stems = {os.path.splitext(name)[0]
+                              for name in existing_names
+                              if name.endswith('.txt')}
+    # Stems (casefolded) of the caption files the images of this batch will
+    # write to `destination`: the caption file follows the image's stem, so
+    # two same-stem images (different extension or source folder) would
+    # target the same file, the second silently overwriting the first.
+    used_caption_stems: set[str] = set()
     used_names = set()
     planned = []
     overrides = []
     for image in images:
-        name = unique_name(image.path.name, used_names)
+        # Only `used_names` (the batch) restricts the name itself: an image
+        # whose name matches a file already in `destination` keeps it and is
+        # listed in the overrides (the user confirms replacing it). The
+        # caption stems restrict the STEM, whatever the number.
+        name = unique_name(image.path.name, used_names,
+                           existing_caption_stems | used_caption_stems)
         used_names.add(name.casefold())
         destination_path = destination / name
         same_location = is_in_place(image.path, destination_path)
-        if not same_location:
-            if name.casefold() in existing_names:
-                overrides.append(name)
-            if write_text_files:
-                # The caption file follows the (possibly renamed) image name.
-                text_name = f'{destination_path.stem}.txt'
-                if text_name.casefold() in existing_names:
-                    overrides.append(text_name)
+        if not same_location and name.casefold() in existing_names:
+            overrides.append(name)
+        if write_text_files and (image.tags or image.description):
+            # Exactly the condition the export loop writes a caption file
+            # for: such an image claims its stem so no other image of this
+            # batch can target the same caption file. In-place images claim
+            # too (their caption write lands on the destination stem). The
+            # Image objects are not mutated between plan and export (the
+            # dialog is modal).
+            used_caption_stems.add(destination_path.stem.casefold())
         planned.append((image, destination_path))
     return planned, overrides
 
@@ -156,6 +179,15 @@ def _export_image_file(source: Path, destination: Path,
             # Export a real copy instead so the move is clean.
             shutil.copy(source, destination)
         else:
+            # A non-strict `resolve()` succeeds for a vanished path too, and
+            # `symlink_to` would then create a dangling link and report
+            # success (unlike copy and hard link, whose syscalls fail on a
+            # missing source): reject a vanished source explicitly so it is
+            # reported as failed. `exists()` follows symlinks, so a dangling
+            # symlink source is rejected too (linking to its missing target
+            # would be broken).
+            if not source.exists():
+                raise FileNotFoundError(f'{source} no longer exists')
             # Always write an absolute link so the link works regardless of
             # where the export folder (or the source) is later moved.
             destination.symlink_to(source.resolve())

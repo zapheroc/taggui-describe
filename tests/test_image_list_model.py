@@ -11,9 +11,9 @@
 - the batch tag operations (find and replace, sorts, reverse, shuffle,
   move to front, remove duplicates/empties, add/remove/rename/delete tags)
 - undo/redo (snapshot history, the 32-entry cap, `discard_last_undo_entry`,
-  history cleared by a reload or a structural refresh)
+  history cleared by a reload or a structure/content/caption refresh)
 - `apply_refresh_result` (additions, removals, file content and caption
-  updates) and `snapshot_file_times`
+  updates) and `RefreshScanner`'s worker-thread snapshot
 - the module-level helpers (`get_image_suffixes`, `get_file_paths`,
   `get_image_dimensions`)
 
@@ -30,8 +30,9 @@ from PySide6.QtGui import QIcon
 
 import models.image_list_model as image_list_model_module
 from models.image_list_model import (UNDO_STACK_SIZE, ImageListModel,
-                                     Location, RefreshResult, Scope,
-                                     get_file_paths, get_image_dimensions,
+                                     Location, RefreshResult, RefreshScanner,
+                                     Scope, get_file_paths,
+                                     get_image_dimensions,
                                      get_image_suffixes)
 from models.image_storage import write_caption_file
 from utils.image import Image
@@ -940,7 +941,7 @@ class TestTextMatchCount:
             Location.DESCRIPTIONS) == 2
 
 
-# --- Refresh (apply_refresh_result / snapshot_file_times) ---------------------------
+# --- Refresh (apply_refresh_result / the scanner's snapshot) ------------------------
 
 class TestRefresh:
 
@@ -1043,6 +1044,51 @@ class TestRefresh:
         assert model.images[1].tags == ['gamma', 'delta']
         assert model.images[1].description == 'new desc'
 
+    def test_apply_refresh_result_caption_update_clears_history(
+            self, make_image_list_model, load_model, tmp_path):
+        # Regression (m6): a caption-only refresh (text-file mode) replaced
+        # the in-memory tags/description but did not clear the position-
+        # based undo/redo history — a later Ctrl+Z restored the pre-edit
+        # values and PERSISTED them, silently overwriting the user's
+        # external edit on disk. The history is cleared now, exactly as a
+        # structure or content change does.
+        model = make_image_list_model(backend='text')
+        model = load_model(model, _standard_directory)
+        directory = tmp_path / 'images'
+        b_path = directory / 'b.png'
+
+        # An in-app edit: the undo stack is non-empty and the caption file
+        # holds the edited tags.
+        model.add_tags(['edited'], [model.index(1)])
+        model.save_thread_pool.waitForDone()
+        assert model.undo_stack
+        assert 'edited' in model.images[1].tags
+
+        # An external caption edit (different tags, a new mtime), reported
+        # by the scanner as a `'caption'`-only entry.
+        caption = b_path.with_suffix('.txt')
+        caption.write_text('gamma, delta\n\nnew desc')
+        stat = caption.stat()
+        undo_actions = []
+        model.update_undo_and_redo_actions_requested.connect(
+            lambda: undo_actions.append(1))
+        result = RefreshResult(
+            directory, [], {},
+            {b_path: {'caption': (None, stat.st_mtime_ns,
+                                  ['gamma', 'delta'], 'new desc')}})
+        structure_changed, changed_rows = model.apply_refresh_result(result)
+
+        # The image values are still updated (the existing behavior)...
+        assert not structure_changed
+        assert changed_rows == [1]
+        assert model.images[1].tags == ['gamma', 'delta']
+        assert model.images[1].description == 'new desc'
+        # ...and the stale history is cleared with the action update.
+        assert not model.undo_stack
+        assert not model.redo_stack
+        assert model.newest_history_item is None
+        assert undo_actions
+
     def test_apply_refresh_result_empty_caption_read_does_not_wipe_content(
             self, make_image_list_model, load_model, tmp_path):
         model = make_image_list_model(backend='text')
@@ -1074,32 +1120,54 @@ class TestRefresh:
         assert model.images[1].tags == []
         assert model.images[1].description == ''
 
-    def test_snapshot_file_times_database_mode(self, image_list_model,
-                                               load_images):
+    def test_refresh_scanner_snapshot_database_mode(self, image_list_model,
+                                                    load_images, tmp_path):
+        # Regression (m7): the snapshot baseline used to be stat'ed on the
+        # GUI thread (`snapshot_file_times`, ~2 stats per text-mode image);
+        # the scanner now takes it in its worker thread, before the scan.
         model = load_images(_standard_directory)
-        snapshot = model.snapshot_file_times()
+        results = []
+        scanner = RefreshScanner(tmp_path / 'images', get_image_suffixes(),
+                                 model.storage, list(model.images), set())
+        scanner.refresh_complete.connect(lambda result: results.append(result))
+        assert scanner.snapshot == {}
+        scanner.run()
         for image in model.images:
-            image_mtime, caption_mtime = snapshot[image.path]
+            image_mtime, caption_mtime = scanner.snapshot[image.path]
             assert image_mtime == image.path.stat().st_mtime_ns
             assert caption_mtime is None  # the database is the source of truth
+        # The snapshot ran before the scan: nothing changed, so the diff is
+        # empty.
+        assert len(results) == 1
+        result = results[0]
+        assert not result.added_images
+        assert not result.removed_paths
+        assert not result.updates
+        assert scanner not in scanner.registry
 
-    def test_snapshot_file_times_text_mode(self, make_image_list_model,
-                                           load_model):
+    def test_refresh_scanner_snapshot_text_mode(self, make_image_list_model,
+                                                load_model, tmp_path):
         def populate(directory):
             _standard_directory(directory)
             make_image(directory / 'e.png')  # no caption file
 
         model = make_image_list_model(backend='text')
         model = load_model(model, populate)
-        snapshot = model.snapshot_file_times()
+        results = []
+        scanner = RefreshScanner(tmp_path / 'images', get_image_suffixes(),
+                                 model.storage, list(model.images), set())
+        scanner.refresh_complete.connect(lambda result: results.append(result))
+        scanner.run()
         for image in model.images:
-            image_mtime, caption_mtime = snapshot[image.path]
+            image_mtime, caption_mtime = scanner.snapshot[image.path]
             assert image_mtime == image.path.stat().st_mtime_ns
             if image.path.name == 'e.png':
                 assert caption_mtime is None
             else:
                 assert caption_mtime == \
                     image.path.with_suffix('.txt').stat().st_mtime_ns
+        assert len(results) == 1
+        assert not results[0].updates
 
 
 # --- Storage switching helpers --------------------------------------------------------

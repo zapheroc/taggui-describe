@@ -359,7 +359,7 @@ class RefreshScanner(QObject, QRunnable):
     refresh_complete = Signal(object)
 
     def __init__(self, directory_path: Path, image_suffixes: list,
-                 storage: ImageStorage, snapshot: dict, registry: set):
+                 storage: ImageStorage, images: list, registry: set):
         QObject.__init__(self)
         QRunnable.__init__(self)
         # The thread pool must not delete the C++ object while Python may
@@ -368,14 +368,19 @@ class RefreshScanner(QObject, QRunnable):
         self.directory_path = directory_path
         self.image_suffixes = image_suffixes
         self.storage = storage
+        # A copy of the model's image list (the GUI thread does only the
+        # cheap `list(...)` copy): the snapshot below is built from it in
+        # the worker thread, so the stat I/O never blocks the UI.
+        self.images = images
         # path -> (image mtime_ns, caption mtime_ns or None) for every image
-        # currently loaded, captured on the main thread before the scan.
-        self.snapshot = snapshot
+        # currently loaded; built by `run` before the scan.
+        self.snapshot: dict = {}
         self.registry = registry
         registry.add(self)
 
     @Slot()
     def run(self):
+        self.snapshot = self._take_snapshot()
         try:
             result = self._scan()
         except Exception as exception:
@@ -389,6 +394,38 @@ class RefreshScanner(QObject, QRunnable):
             result = RefreshResult(self.directory_path, [], set(), {})
         self._notify(result)
         self.registry.discard(self)
+
+    def _take_snapshot(self) -> dict:
+        """
+        For every loaded image, `(image mtime_ns, caption mtime_ns)`,
+        captured now (in the worker thread, a few milliseconds after the
+        refresh was requested — a change in that window is simply picked up
+        by the next refresh) as the baseline the scan compares against
+        after re-scanning the directory.
+
+        The caption file's time is only recorded in text-file mode: in
+        database mode the database is the source of truth for the tags and
+        description, so the caption file is irrelevant (and stat'ing it
+        would double the per-image cost). None when the file (or caption)
+        could not be stat'ed.
+        """
+        snapshot: dict = {}
+        text_file_mode = not self.storage.shared_content_records
+        for image in self.images:
+            try:
+                image_mtime = image.path.stat().st_mtime_ns
+            except OSError:
+                image_mtime = None
+            if text_file_mode:
+                try:
+                    caption_mtime = (image.path.with_suffix('.txt')
+                                     .stat().st_mtime_ns)
+                except OSError:
+                    caption_mtime = None
+            else:
+                caption_mtime = None
+            snapshot[image.path] = (image_mtime, caption_mtime)
+        return snapshot
 
     def _notify(self, result: 'RefreshResult'):
         try:
@@ -1334,40 +1371,15 @@ class ImageListModel(QAbstractListModel):
         self._path_to_row = {image.path: row
                              for row, image in enumerate(self.images)}
         # The in-flight thumbnail tasks are keyed by row: their row
-        # numbers are stale.
-        self.thumbnail_generation += 1
+        # numbers are stale. Discard that pass (the generation bump) and
+        # restart the generation for the rows that still lack a
+        # thumbnail — `data()` DecorationRole is not lazy, so a row whose
+        # thumbnail had not finished generating at sort time would never
+        # get one otherwise (and a refresh's full pass, started just
+        # before a re-sort, would be invalidated without being restarted).
+        self.start_thumbnail_generation()
         self.update_undo_and_redo_actions_requested.emit()
         return True
-
-    def snapshot_file_times(self) -> dict:
-        """
-        For every loaded image, `(image mtime_ns, caption mtime_ns)`,
-        captured now (on the GUI thread) as the baseline a `RefreshScanner`
-        compares against after re-scanning the directory.
-
-        The caption file's time is only recorded in text-file mode: in
-        database mode the database is the source of truth for the tags and
-        description, so the caption file is irrelevant (and stat'ing it
-        would double the per-image cost). None when the file (or caption)
-        could not be stat'ed.
-        """
-        snapshot: dict = {}
-        text_file_mode = not self.storage.shared_content_records
-        for image in self.images:
-            try:
-                image_mtime = image.path.stat().st_mtime_ns
-            except OSError:
-                image_mtime = None
-            if text_file_mode:
-                try:
-                    caption_mtime = (image.path.with_suffix('.txt')
-                                     .stat().st_mtime_ns)
-                except OSError:
-                    caption_mtime = None
-            else:
-                caption_mtime = None
-            snapshot[image.path] = (image_mtime, caption_mtime)
-        return snapshot
 
     def _build_duplicate_index(self):
         """
@@ -1409,9 +1421,10 @@ class ImageListModel(QAbstractListModel):
         signals so that the proxy model (and the view) stays in sync.
 
         Returns `(structure_changed, changed_rows)`: whether rows were added
-        or removed or an image's content changed (so the tag counter must be
-        recounted and the undo history cleared), and the rows of the images
-        whose data changed.
+        or removed or an image's content changed (so the thumbnails must be
+        regenerated), and the rows of the images whose data changed. The
+        position-based undo/redo history is cleared whenever the structure,
+        a file's content, or (in text-file mode) a caption file changed.
         """
         # A directory load is in progress (see
         # `MainWindow.on_refresh_complete`): it replaces the whole list, so
@@ -1420,6 +1433,7 @@ class ImageListModel(QAbstractListModel):
             return (False, [])
         structure_changed = False
         content_changed = False
+        caption_changed = False
         changed_rows = []
 
         # Removals: files that are gone from disk.
@@ -1537,9 +1551,15 @@ class ImageListModel(QAbstractListModel):
                             description = reread_description
                     image.tags = tags
                     image.description = description
+                    # An external caption edit replaced the in-memory tags
+                    # and description: the position-based undo/redo history
+                    # (which would restore the old values and persist them,
+                    # overwriting the edit) is stale now (text-file mode
+                    # only — the scanner reports captions there).
+                    caption_changed = True
                     changed_rows.append(row)
 
-        if structure_changed or content_changed:
+        if structure_changed or content_changed or caption_changed:
             # The duplicate groups may have changed (files removed, added, or
             # content replaced): rebuild the index and record the rows whose
             # (duplicate_count, duplicate_position) changed.
@@ -1551,8 +1571,9 @@ class ImageListModel(QAbstractListModel):
                 if (image.duplicate_count, image.duplicate_position) \
                         != previous_flags[id(image)]:
                     changed_rows.append(row)
-            # The list's structure (or the content of a file) changed, so
-            # the position-based undo/redo history no longer refers to the
+            # The list's structure (or the content of a file, or the
+            # caption of an image in text-file mode) changed, so the
+            # position-based undo/redo history no longer refers to the
             # same images and contents: clear it, exactly as a directory
             # load does.
             self.undo_stack.clear()

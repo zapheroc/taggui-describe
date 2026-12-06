@@ -152,6 +152,14 @@ def move_images_to_folder(parent, image_paths: list[Path],
     skipped = 0
     # Names already planned for earlier images of this batch (casefolded).
     used_names = set()
+    # Stems (casefolded) of the destination caption files written by earlier
+    # images of this batch. An image that owns its own caption file must not
+    # be planned under one of them: its caption write would then land on top
+    # of the earlier image's file — and only fail after the image itself had
+    # already been moved, stranding it next to a foreign caption (the
+    # same-folder shared-caption case is exempt: those images deliberately
+    # share one destination caption).
+    used_caption_stems: set[str] = set()
     # Source caption key -> caption target keys already written.
     written_captions: dict[str, set[str]] = {}
     for image_path in image_paths:
@@ -160,14 +168,27 @@ def move_images_to_folder(parent, image_paths: list[Path],
             # The image is already in the destination folder.
             skipped += 1
             continue
+        # Does an earlier image of this batch that shares this image's
+        # caption file already own a destination caption for it? (Same
+        # stem in the same source folder, e.g. `cat.jpg` and `cat.png`
+        # using `cat.txt`.) Such an image keeps its stem — the pair shares
+        # one destination caption, whatever it is.
+        caption_file_path = image_path.with_suffix('.txt')
+        caption_exists = caption_file_path.exists()
+        key = caption_key(image_path)
+        shared_caption = caption_exists and key in written_captions
         # `existing_names` holds the names already in `destination`,
         # `used_names` the names planned for earlier images of this batch,
-        # and `existing_caption_stems` the stems of the caption files already
-        # in `destination` (see above): every candidate must be free of all
-        # three, so the image is never placed under a name whose caption
-        # file it would silently adopt (or overwrite).
-        name = unique_name(image_path.name, existing_names | used_names,
-                           existing_caption_stems)
+        # `existing_caption_stems` the stems of the caption files already
+        # in `destination` (see above), and `used_caption_stems` the stems
+        # of the caption files this batch already wrote (see above): every
+        # candidate must be free of all of them, so the image is never
+        # placed under a name whose caption file it would silently adopt
+        # (or that its own caption write would land on top of).
+        name = unique_name(
+            image_path.name, existing_names | used_names,
+            existing_caption_stems if shared_caption
+            else existing_caption_stems | used_caption_stems)
         used_names.add(name.casefold())
         destination_path = destination / name
         try:
@@ -213,6 +234,12 @@ def move_images_to_folder(parent, image_paths: list[Path],
                     shutil.copy2(caption_file_path,
                                  destination_caption_path)
                 written_targets.add(target_caption_key)
+                # A later image of this batch must not be planned under
+                # this stem (its own caption write would land on top of
+                # this file): claim it now that the file is written
+                # (a failed write claims nothing).
+                used_caption_stems.add(destination_caption_path.stem
+                                       .casefold())
         except OSError as exception:
             errors.append(f'{image_path.name} was moved, but its caption '
                           f'file {caption_file_path.name} could not be: '
@@ -987,17 +1014,16 @@ class ImageListView(QListView):
         if not move_directory_path:
             return
         move_directory_path = Path(move_directory_path)
-        for image in selected_images:
-            try:
-                image.path.replace(move_directory_path / image.path.name)
-                caption_file_path = image.path.with_suffix('.txt')
-                if caption_file_path.exists():
-                    caption_file_path.replace(
-                        move_directory_path / caption_file_path.name)
-            except OSError:
-                QMessageBox.critical(self, 'Error',
-                                     f'Failed to move {image.path} to '
-                                     f'{move_directory_path}.')
+        # The shared helper (never-overwrite renaming, shared-caption
+        # safety, cross-drive moves, one summary dialog) instead of the
+        # old per-image `Path.replace` loop, which silently overwrote,
+        # broke shared captions and failed across drives.
+        source_model = self.proxy_image_list_model.sourceModel()
+        move_images_to_folder(
+            self,
+            [image.path for image in selected_images],
+            move_directory_path,
+            [image.path for image in source_model.images])
         self.directory_reload_requested.emit()
 
     @Slot()
