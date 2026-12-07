@@ -1,21 +1,29 @@
+import sqlite3
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import (QEventLoop, QItemSelectionModel, QKeyCombination,
-                            QModelIndex, QPoint, QUrl, Qt, Slot, QTimer)
-from PySide6.QtGui import (QAction, QCloseEvent, QDesktopServices, QIcon,
+                            QModelIndex, QObject, QPoint, QRunnable, QUrl, Qt,
+                            QThreadPool, Signal, Slot, QTimer)
+from PySide6.QtGui import (QAction, QCloseEvent, QDesktopServices, QIcon, QFont,
                            QKeySequence, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QApplication, QFileDialog, QMainWindow, QMenu,
-                               QMessageBox, QStackedWidget, QVBoxLayout,
-                               QWidget)
-from transformers import AutoTokenizer
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog,
+                               QLabel, QMainWindow, QMenu, QMessageBox,
+                               QStackedWidget, QVBoxLayout, QWidget)
+from utils.clip_tokenizer import ClipTokenizer
 
 from dialogs.batch_reorder_tags_dialog import BatchReorderTagsDialog
+from dialogs.export_images_dialog import ExportImagesDialog
 from dialogs.find_and_replace_dialog import FindAndReplaceDialog
 from dialogs.settings_dialog import SettingsDialog
-from models.image_list_model import ImageListModel
+from models.image_list_model import (ImageListModel, RefreshScanner,
+                                     get_image_suffixes)
+from models.image_storage import (get_database_path, get_database_tag_names,
+                                  get_image_storage, get_storage_backend)
 from models.image_tag_list_model import ImageTagListModel
 from models.proxy_image_list_model import ProxyImageListModel
 from models.tag_counter_model import TagCounterModel
+from models.tag_suggestion_model import TagSuggestionModel
 from utils.big_widgets import BigPushButton
 from utils.image import Image
 from utils.key_press_forwarder import KeyPressForwarder
@@ -34,6 +42,71 @@ GITHUB_REPOSITORY_URL = 'https://github.com/zapheroc/taggui-describe'
 TOKENIZER_DIRECTORY_PATH = Path('clip-vit-base-patch32')
 
 
+class DatabaseTagNamesTask(QObject, QRunnable):
+    """
+    Loads the database's tag names (the `SELECT name FROM tags` scan behind
+    the tag suggestions) off the GUI thread.
+
+    Follows the `RefreshScanner` pattern: the task is added to a
+    strong-reference `registry` set (so it is not garbage collected while
+    the thread pool still references it) and removed from it when it is
+    done. It reports by signal, which is delivered to the GUI thread; the
+    generation number lets the receiver discard the result when a newer
+    invalidation (a backend switch, a different database, a newer query)
+    superseded it.
+
+    `run` looks up `get_database_tag_names` in this module's globals when it
+    runs (rather than binding the function object at construction time), so
+    it can be patched for testing.
+    """
+
+    names_ready = Signal(int, object)
+    failed = Signal(int)
+
+    def __init__(self, generation: int, database_path: Path, registry: set):
+        QObject.__init__(self)
+        QRunnable.__init__(self)
+        self.generation = generation
+        self.database_path = database_path
+        self.registry = registry
+        # The thread pool must not delete the C++ object while Python may
+        # still reference it.
+        self.setAutoDelete(False)
+        registry.add(self)
+
+    @Slot()
+    def run(self):
+        try:
+            names = get_database_tag_names(self.database_path)
+        except Exception as exception:
+            # The database may be unavailable (for example, it is corrupted
+            # or was removed while the query was running). Report the
+            # failure so the in-flight marker is cleared and the next
+            # refresh retries; the suggestions keep offering the loaded
+            # images' tags meanwhile.
+            print(f'Failed to load tag suggestions from the database: '
+                  f'{exception}', file=sys.stderr)
+            self._notify_failed()
+        else:
+            self._notify_ready(names)
+        self.registry.discard(self)
+
+    def _notify_ready(self, names: list[str]):
+        try:
+            self.names_ready.emit(self.generation, names)
+        except RuntimeError:
+            # The receiver (and therefore the main window) has been
+            # destroyed, so there is no one to notify.
+            pass
+
+    def _notify_failed(self):
+        try:
+            self.failed.emit(self.generation)
+        except RuntimeError:
+            # The receiver has been destroyed; there is no one to notify.
+            pass
+
+
 class MainWindow(QMainWindow):
     def __init__(self, app: QApplication):
         super().__init__()
@@ -42,19 +115,51 @@ class MainWindow(QMainWindow):
         # The path of the currently loaded directory. This is set later when a
         # directory is loaded.
         self.directory_path = None
+        # The `RefreshScanner` currently running (a directory refresh), or
+        # None when no refresh is in flight (see `refresh_changed_image_files`).
+        self._refresh_scanner = None
         image_list_image_width = self.settings.value(
             'image_list_image_width',
             defaultValue=DEFAULT_SETTINGS['image_list_image_width'], type=int)
         tag_separator = get_tag_separator()
         self.image_list_model = ImageListModel(image_list_image_width,
                                                tag_separator)
-        tokenizer = AutoTokenizer.from_pretrained(
-            get_resource_path(TOKENIZER_DIRECTORY_PATH))
+        # A lightweight token counter (see `utils/clip_tokenizer.py`): it loads
+        # the CLIP `tokenizer.json` via the Rust `tokenizers` library instead of
+        # `transformers.AutoTokenizer`, so app startup does not import
+        # `transformers`/`torch`. It produces identical token IDs to
+        # `AutoTokenizer` and exposes the same `tokenizer(text).input_ids`
+        # interface the tag editor and `tokens:` filter rely on.
+        tokenizer = ClipTokenizer(get_resource_path(TOKENIZER_DIRECTORY_PATH))
+        # The image list's "Sort by" combo uses the same tokenizer for its
+        # `Token count` field (the model is built before the tokenizer).
+        self.image_list_model.set_tokenizer(tokenizer)
         self.proxy_image_list_model = ProxyImageListModel(
             self.image_list_model, tokenizer, tag_separator)
         self.image_list_model.proxy_image_list_model = (
             self.proxy_image_list_model)
         self.tag_counter_model = TagCounterModel()
+        # The suggestions offered in the Add Tag box (database-wide when the
+        # database is the active storage backend).
+        self.tag_suggestion_model = TagSuggestionModel()
+        # Cache of the tag names stored in the database (a list, in
+        # alphabetical order), used by `update_tag_suggestions` so that the
+        # per-caption suggestion refresh does not scan the entire database
+        # every time. None when the cache is empty or known to be stale
+        # (see `_database_tag_names`).
+        self._cached_database_tag_names: list[str] | None = None
+        # The generation of the tag names the cache (or an in-flight query)
+        # is for: bumped by `invalidate_database_tag_names` so that a query
+        # started for an older generation is discarded when it arrives.
+        self._tag_names_generation = 0
+        # The generation the in-flight `DatabaseTagNamesTask` was started
+        # for, or None when no query is running (see
+        # `_start_database_tag_names_task`).
+        self._tag_names_inflight_generation: int | None = None
+        # Strong references to the tag-name tasks running in the global
+        # thread pool (each task removes itself from the set when it is
+        # done).
+        self._tag_name_tasks: set = set()
         self.image_tag_list_model = ImageTagListModel()
 
         self.setWindowIcon(QIcon(QPixmap(get_resource_path(ICON_PATH))))
@@ -70,7 +175,7 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,
                            self.image_list)
         self.image_tags_editor = ImageTagsEditor(
-            self.proxy_image_list_model, self.tag_counter_model,
+            self.proxy_image_list_model, self.tag_suggestion_model,
             self.image_tag_list_model, self.image_list, tokenizer,
             tag_separator)
         # The thumbnails need the editor to redirect typing to the Add Tag
@@ -265,16 +370,30 @@ class MainWindow(QMainWindow):
         self.image_list_selection_model.clearCurrentIndex()
         self.centralWidget().setCurrentWidget(self.image_viewer)
         self.reload_directory_action.setDisabled(False)
-        self.image_tags_editor.tag_input_box.setDisabled(False)
-        self.auto_captioner.start_cancel_button.setDisabled(False)
+        # A directory load replaces the whole image list, so an in-flight
+        # captioning run would act on stale row indices: cancel it first.
+        # Its button stays enabled as "Cancel" until the run actually ends
+        # (see `_set_directory_load_in_progress`).
+        if self.auto_captioner.is_captioning:
+            self.auto_captioner.start_or_cancel_captioning()
         # The images are loaded on background threads. When the load is
         # complete, `directory_loaded` is emitted and `on_directory_loaded`
-        # selects the requested image.
+        # selects the requested image. While the load is in flight, the
+        # editing affordances are disabled (see
+        # `_set_directory_load_in_progress`).
         self.image_list_model.load_directory(path)
 
     @Slot()
     def on_directory_loaded(self):
-        """Select the requested image once the directory has loaded."""
+        """Populate the tag counter and the tag suggestions (they were left
+        untouched while the directory load was in flight) and select the
+        requested image once the directory has loaded."""
+        # The per-chunk `dataChanged` emissions of the load were skipped by
+        # `on_image_data_changed`, so this is the one place the tag counter
+        # sees the newly loaded images: a full recount, and the database's
+        # tag names re-queried (they may differ for a different folder).
+        self.tag_counter_model.count_tags(self.image_list_model.images)
+        self.invalidate_database_tag_names()
         row_count = self.proxy_image_list_model.rowCount()
         select_index = self._pending_select_index
         # If the selected image index is out of bounds due to images being
@@ -284,10 +403,42 @@ class MainWindow(QMainWindow):
         if row_count > 0:
             self.image_list.list_view.set_current_image_index(
                 self.proxy_image_list_model.index(select_index, 0))
+            # A load whose sort was deferred to a background token-count
+            # computation reorders (and resets) the model after this
+            # selection: arm the image list to restore it (a no-op when no
+            # such sort is pending).
+            self.image_list.arm_pending_sort_restore()
         # If no images are present there will be no currentChanged signal and
         # therefore no first_image_rendered signal, so show the window now.
         if not self.image_list_model.images:
             self._show_window()
+
+    @Slot(bool)
+    def _set_directory_load_in_progress(self, in_progress: bool):
+        """
+        Enable or disable the editing affordances for the duration of a
+        directory load. While it is in flight, the list rows are still
+        placeholders (the images' tags, descriptions and thumbnails are not
+        loaded yet), so an edit could not target a valid state; the model's
+        own guards are the backstop.
+        """
+        self.image_tags_editor.set_editing_enabled(not in_progress)
+        self.find_and_replace_action.setEnabled(not in_progress)
+        self.batch_reorder_tags_action.setEnabled(not in_progress)
+        self.remove_duplicate_tags_action.setEnabled(not in_progress)
+        self.remove_empty_tags_action.setEnabled(not in_progress)
+        self.find_duplicates_action.setEnabled(not in_progress)
+        self.export_images_action.setEnabled(not in_progress)
+        # The captioner's Start/Cancel button: while a captioning run is in
+        # flight, it stays enabled as "Cancel" (a directory load cancels the
+        # run, see `load_directory`, and the run's `finished` handler
+        # re-enables and relabels the button when it ends); otherwise it is a
+        # Start button and is disabled for the duration of the load.
+        if self.auto_captioner.is_captioning:
+            self.auto_captioner.start_cancel_button.setEnabled(True)
+        else:
+            self.auto_captioner.start_cancel_button.setEnabled(
+                not in_progress)
 
     @Slot()
     def select_and_load_directory(self):
@@ -303,11 +454,22 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def reload_directory(self):
+        # F5 / Ctrl+Shift+L, and the "reload after delete/move" requests, use
+        # the fast path: re-scan the directory and apply only the diff, so
+        # the list, the selection and the undo history are preserved.
+        self.refresh_changed_image_files()
+
+    @Slot()
+    def _reload_directory_full(self):
+        """Reload the whole directory from scratch (no diffing), preserving
+        the filter text and the selected image's index."""
         # Save the filter text and the index of the selected image to restore
         # them after reloading the directory.
         filter_text = self.image_list.filter_line_edit.text()
         select_index_key = ('image_index'
-                            if self.proxy_image_list_model.filter is None
+                            if (self.proxy_image_list_model.filter is None
+                                and not self.proxy_image_list_model
+                                .filter_duplicates)
                             else 'filtered_image_index')
         select_index = self.settings.value(select_index_key, type=int) or 0
         # Selecting the image is deferred to `on_directory_loaded` because
@@ -316,11 +478,408 @@ class MainWindow(QMainWindow):
         self.image_list.filter_line_edit.setText(filter_text)
 
     @Slot()
+    def refresh_changed_image_files(self):
+        """
+        Refresh the loaded images after files were changed on disk (an
+        in-app delete or move, or F5 / Ctrl+Shift+L).
+
+        Instead of reloading the whole directory, this re-scans it on a
+        background thread (`RefreshScanner`) and applies only the diff (see
+        `ImageListModel.apply_refresh_result`), so the images that were not
+        touched are not re-hashed or re-read.
+        """
+        if self.directory_path is None or not self.directory_path.exists():
+            return
+        if self._refresh_scanner is not None:
+            # A refresh is already running; it scans the current state of the
+            # directory, so it will pick up any further changes made before
+            # it finished.
+            return
+        if self.image_list_model.directory_load_worker is not None:
+            # A full directory load is in flight (it replaces the whole
+            # list); refreshing against it would race with the load. The
+            # load's `directory_loaded` will show the current state anyway.
+            return
+        scanner = RefreshScanner(
+            self.directory_path, get_image_suffixes(),
+            self.image_list_model.storage,
+            # A copy of the loaded images: the scanner stat's them (the
+            # snapshot baseline) in its worker thread, so the GUI thread
+            # does only this cheap copy.
+            list(self.image_list_model.images),
+            self.image_list_model._running_tasks)
+        scanner.refresh_complete.connect(self.on_refresh_complete)
+        self._refresh_scanner = scanner
+        QThreadPool.globalInstance().start(scanner)
+
+    @Slot(object)
+    def on_refresh_complete(self, result):
+        """Apply a finished directory refresh. Runs on the GUI thread."""
+        self._refresh_scanner = None
+        # The directory was changed (or reloaded) while the scan was running.
+        if result.directory_path != self.directory_path:
+            return
+        if self.image_list_model.directory_load_worker is not None:
+            # A full directory load superseded this refresh (it started
+            # before the load and finished during it). Applying the diff
+            # would interleave its row insertions and removals with the
+            # load's own: the load's placeholder `beginInsertRows` assumes
+            # an empty list, and a removal would leave the load's
+            # `_path_to_row` map stale. The load's `directory_loaded`
+            # shows the current state anyway (see
+            # `refresh_changed_image_files`).
+            return
+        structure_changed, changed_rows = (
+            self.image_list_model.apply_refresh_result(result))
+        if ((structure_changed or changed_rows)
+                and not self.image_list.is_default_sort()):
+            # The rows changed (files added or removed, or an image's
+            # content replaced) and the list is not in the default
+            # Path/Ascending order: re-apply the user's sort so the new (or
+            # changed) rows land where the sort puts them (the restore of
+            # the selection the reorder moved happens inside
+            # `apply_current_sort`). The default sort is left alone: it is
+            # the order a load produces, and a refresh with new files
+            # leaves them at the end until the user re-sorts.
+            self.image_list.apply_current_sort()
+        if structure_changed and not changed_rows:
+            # Only rows were added or removed (no image's content changed),
+            # so no `dataChanged` was emitted and the tag counter and the
+            # tag suggestions still include (or exclude) the images whose
+            # rows were removed (or added). Refresh them here, exactly as
+            # the full-recount branch of `on_image_data_changed` does.
+            self.tag_counter_model.count_tags(self.image_list_model.images)
+            self.invalidate_database_tag_names()
+        # If the image shown in the full-resolution viewer changed on disk,
+        # reload it (its list thumbnail is refreshed by the model).
+        current_index = self.image_list_selection_model.currentIndex()
+        current_image = (current_index.data(Qt.ItemDataRole.UserRole)
+                         if current_index.isValid() else None)
+        if (current_image is not None
+                and current_image.path in result.updates
+                and 'file' in result.updates[current_image.path]):
+            self.image_viewer.load_image(current_index)
+
+    @Slot()
     def show_settings_dialog(self):
         settings_dialog = SettingsDialog(parent=self)
         settings_dialog.variant_grid_overlay_settings_changed.connect(
             self.image_viewer.refresh_grid_overlay_style)
+        settings_dialog.image_list_resolution_badge_settings_changed.connect(
+            self.refresh_image_list_resolution_badge_style)
+        settings_dialog.storage_backend_change_requested.connect(
+            lambda new_mode: self.handle_storage_backend_change(
+                settings_dialog, new_mode))
+        settings_dialog.database_changed_requested.connect(
+            self.on_database_changed)
         settings_dialog.exec()
+
+    @Slot()
+    def refresh_image_list_resolution_badge_style(self):
+        self.image_list.list_view.refresh_resolution_badge_style()
+
+    @Slot(object, str)
+    def handle_storage_backend_change(self, settings_dialog, new_mode: str):
+        """
+        Switch the tags/descriptions storage mode (from the Settings dialog).
+        Switching moves no data unless the user checks the override box:
+        then the tags and descriptions of the loaded images are written to
+        caption files (when switching to text files) or imported into the
+        database (when switching to the database).
+        """
+        old_mode = self.settings.value(
+            'storage_backend',
+            defaultValue=DEFAULT_SETTINGS['storage_backend'], type=str)
+        if new_mode == old_mode:
+            return
+        if not self.image_list_model.images:
+            # There are no loaded images, so there is no data to move.
+            self._apply_storage_backend(new_mode)
+            return
+        is_to_sqlite = new_mode == 'sqlite'
+        image_count = len(self.image_list_model.images)
+        message_box = QMessageBox()
+        message_box.setIcon(QMessageBox.Icon.Question)
+        if is_to_sqlite:
+            message_box.setWindowTitle('Switch to Database Storage')
+            message_box.setText('TagGUI will store tags and descriptions in '
+                                'the SQLite database from now on.')
+            override_text = 'Migrate and override database values'
+            override_note = (
+                f'If enabled, the tags and descriptions of the {image_count} '
+                'currently loaded images will be imported from their caption '
+                'files into the database, overwriting existing database '
+                'records for those images. Images without tags or a '
+                'description are skipped.')
+        else:
+            message_box.setWindowTitle('Switch to Text File Storage')
+            message_box.setText('TagGUI will store tags and descriptions in '
+                                'caption files (.txt) next to the images '
+                                'from now on.')
+            override_text = 'Migrate and override text files'
+            override_note = (
+                f'If enabled, the tags and descriptions of the {image_count} '
+                'currently loaded images will be written to caption files, '
+                'overwriting existing caption files. Images without tags or '
+                'a description are skipped.')
+        # The check box must be a child of the message box.
+        override_check_box = QCheckBox(override_text, message_box)
+        message_box.setCheckBox(override_check_box)
+        # Nest the check box together with a description of what it does, so
+        # that the description is clearly associated with the option.
+        # (QMessageBox places the check box at row 2, column 2 of its grid
+        # layout.)
+        grid = message_box.layout()
+        grid.removeWidget(override_check_box)
+        override_group = QWidget(message_box)
+        group_layout = QVBoxLayout(override_group)
+        group_layout.setContentsMargins(0, 0, 0, 0)
+        group_layout.addWidget(override_check_box)
+        override_note_label = QLabel(override_note, override_group)
+        override_note_label.setWordWrap(True)
+        override_note_label.setIndent(20)
+        # Use the application font (i.e. the configured font size) three
+        # point sizes smaller, clamped to a minimum of 1 so that the note
+        # never ends up with a zero or negative size.
+        override_note_font = QFont(QApplication.instance().font())
+        override_note_font.setPointSize(
+            max(1, override_note_font.pointSize() - 3))
+        override_note_font.setItalic(True)
+        override_note_label.setFont(override_note_font)
+        group_layout.addWidget(override_note_label)
+        grid.addWidget(override_group, 2, 2)
+        message_box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        # The default action moves no data.
+        message_box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        if message_box.exec() != QMessageBox.StandardButton.Yes:
+            # The user canceled. Keep the current mode, and restore the
+            # combo to it (nothing was written).
+            settings_dialog.revert_storage_backend(old_mode)
+            return
+        if not override_check_box.isChecked():
+            # Switch without moving any data.
+            self._apply_storage_backend(new_mode)
+            return
+        # Move the loaded images' data to the new storage, then switch.
+        if is_to_sqlite:
+            try:
+                imported_count = (self.image_list_model
+                                  .import_loaded_images_to_database())
+            except (OSError, sqlite3.Error) as exception:
+                self._report_storage_switch_failure(
+                    settings_dialog,
+                    f'Failed to import the loaded images into the database: '
+                    f'{exception}.')
+                return
+            self._apply_storage_backend(new_mode,
+                                       migrated_count=imported_count)
+        else:
+            written_count, failed_paths = (
+                self.image_list_model.export_loaded_images_to_text_files())
+            if failed_paths:
+                self._report_storage_switch_failure(
+                    settings_dialog,
+                    f'Failed to write caption files for {len(failed_paths)} '
+                    f'{pluralize("image", len(failed_paths))} '
+                    f'(first: {failed_paths[0]}).')
+                return
+            self._apply_storage_backend(new_mode,
+                                       migrated_count=written_count)
+
+    def _report_storage_switch_failure(self, settings_dialog, message: str):
+        """
+        Report a failed storage mode switch and keep the current mode (the
+        Settings dialog's combo is restored to it; the setting itself was
+        not yet changed).
+        """
+        current_mode = self.settings.value(
+            'storage_backend',
+            defaultValue=DEFAULT_SETTINGS['storage_backend'], type=str)
+        settings_dialog.revert_storage_backend(current_mode)
+        QMessageBox.critical(self, 'Error', message)
+
+    def _apply_storage_backend(self, new_mode: str, migrated_count: int = 0):
+        """
+        Persist a successful storage mode switch, switch the active storage,
+        and report the result.
+        """
+        self.settings.setValue('storage_backend', new_mode)
+        self.image_list_model.set_storage(get_image_storage())
+        # Reload the directory (if one is loaded) so that the in-memory
+        # tags and descriptions come from the new storage. Without this, the
+        # data that was loaded from the old storage would keep being
+        # displayed — and, the next time an image is edited, written into
+        # the new storage — even though the switch moved no data. (The
+        # reload also clears the undo/redo history, which captured states
+        # of the old storage.) A full reload: the data must come from the
+        # new storage for every image, not just the ones that changed.
+        if self.directory_path is not None and self.directory_path.is_dir():
+            self._reload_directory_full()
+        # The active storage (and therefore the database behind the tag
+        # suggestions) has changed: drop the cached database tag names.
+        self.invalidate_database_tag_names()
+        if migrated_count:
+            if new_mode == 'sqlite':
+                count_text = (f'{migrated_count} '
+                              f'{pluralize("image", migrated_count)}')
+                message = (f'Switched to database storage — imported '
+                           f'{count_text} into the database.')
+            else:
+                count_text = (f'{migrated_count} '
+                              f'{pluralize("caption file", migrated_count)}')
+                message = (f'Switched to text-file storage — wrote {count_text}.')
+        else:
+            if new_mode == 'sqlite':
+                message = 'Switched to database storage. No data was moved.'
+            else:
+                message = 'Switched to text-file storage. No data was moved.'
+        QMessageBox.information(self, 'Storage', message)
+
+    @Slot()
+    def on_database_changed(self):
+        """
+        React to the active database having changed from the Settings dialog
+        (it was cleared, or a database at a new location was adopted instead
+        of the one in use). Re-point the active storage to the database that
+        is now configured, then reload the directory (if one is loaded) so
+        that the in-memory tags and descriptions come from that database
+        rather than from the stale state loaded from the previous one.
+        """
+        self.image_list_model.set_storage(get_image_storage())
+        # A full reload: the data must come from the new database for every
+        # image, not just the ones that changed.
+        if self.directory_path is not None and self.directory_path.is_dir():
+            self._reload_directory_full()
+        # A different database (or none) is now in use: drop the cached
+        # database tag names.
+        self.invalidate_database_tag_names()
+
+    def update_tag_suggestions(self):
+        """
+        Refresh the tag suggestions offered in the Add Tag box. They are the
+        tags of the loaded images, and (when the SQLite database is the
+        active storage backend) all the tags stored in it too, so that every
+        tag ever used is offered no matter which folder is open. The count of
+        a tag is always how many of the loaded images use it, so the tags the
+        user is using most in the current folder sort first and tags that are
+        only in the database sort last (alphabetically), ready to be added.
+
+        This runs for every caption, so it must stay cheap: the database's
+        tag names are cached (`_cached_database_tag_names`), and a cache
+        miss is filled by a worker thread (`_start_database_tag_names_task`)
+        rather than by scanning the database on the GUI thread. On a miss
+        the suggestions are offered from the loaded images' tags immediately
+        (the completer keeps working) and merged with the database's names
+        when the worker reports them (`on_database_tag_names_ready`). When
+        the database cannot be read, the suggestions are the tags of the
+        loaded images only.
+        """
+        local_tag_counts = self.tag_counter_model.tag_counter
+        database_tag_names = self._database_tag_names()
+        if database_tag_names is None:
+            suggestions = list(local_tag_counts.most_common())
+        else:
+            suggestions = self._merged_tag_suggestions(local_tag_counts,
+                                                       database_tag_names)
+        self.tag_suggestion_model.update_suggestions(suggestions)
+
+    def _merged_tag_suggestions(self, local_tag_counts,
+                                database_tag_names: list[str]):
+        """
+        The tag suggestions: the loaded images' tags with their counts, plus
+        the database's tag names (count zero), most used first.
+        """
+        tag_counts = dict(local_tag_counts)
+        for tag_name in database_tag_names:
+            tag_counts.setdefault(tag_name, 0)
+        return sorted(tag_counts.items(),
+                      key=lambda tag_and_count: (
+                          -tag_and_count[1], tag_and_count[0]))
+
+    def invalidate_database_tag_names(self):
+        """
+        Drop the cached database tag names -- the database's tag set may
+        have changed (a save, a backend switch, a different database) -- and
+        refresh the tag suggestions. Bumping the generation counter also
+        discards any in-flight query for the stale names, and the refresh
+        below starts a new one for the new generation (see
+        `_start_database_tag_names_task`).
+        """
+        self._cached_database_tag_names = None
+        self._tag_names_generation += 1
+        self.update_tag_suggestions()
+
+    def _database_tag_names(self) -> list[str] | None:
+        """
+        The names of the tags stored in the database, from the cache when
+        it is valid (see `_cached_database_tag_names`), so that the
+        per-caption suggestion refresh does not re-scan the entire database.
+
+        The cache is a plain list (in the alphabetical order the query
+        returns it), not a set: the merge below iterates over it, and
+        iterating a list is much faster than iterating a set of the same
+        size. Tags the loaded images currently use never need to be in
+        the cache: `update_tag_suggestions` starts from the tag counter,
+        which holds them all.
+
+        When the cache is empty, start the worker thread that loads it and
+        return None, in which case `update_tag_suggestions` offers the
+        loaded images' tags only until the names arrive (or permanently,
+        when the database is not the active storage backend).
+        """
+        if get_storage_backend() != 'sqlite':
+            return None
+        if self._cached_database_tag_names is not None:
+            return self._cached_database_tag_names
+        self._start_database_tag_names_task()
+        return None
+
+    def _start_database_tag_names_task(self):
+        """
+        Start the worker thread that loads the database's tag names (see
+        `DatabaseTagNamesTask`), unless one is already running for the
+        current (or a newer) generation: a second query for the same names
+        would only duplicate the work.
+        """
+        generation = self._tag_names_generation
+        if (self._tag_names_inflight_generation is not None
+                and self._tag_names_inflight_generation >= generation):
+            return
+        self._tag_names_inflight_generation = generation
+        task = DatabaseTagNamesTask(generation, get_database_path(),
+                                    self._tag_name_tasks)
+        task.names_ready.connect(self.on_database_tag_names_ready)
+        task.failed.connect(self.on_database_tag_names_failed)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(int, object)
+    def on_database_tag_names_ready(self, generation: int, names: object):
+        """
+        Apply the worker's tag names. Runs on the GUI thread (the signal is
+        queued, since the task runs in a pool thread). A newer invalidation
+        while the query was in flight bumped the generation, so results for
+        an older generation are discarded (and must not clear the in-flight
+        marker, which may belong to a newer query).
+        """
+        if generation != self._tag_names_generation:
+            return
+        self._tag_names_inflight_generation = None
+        self._cached_database_tag_names = list(names)
+        self.tag_suggestion_model.update_suggestions(
+            self._merged_tag_suggestions(self.tag_counter_model.tag_counter,
+                                         self._cached_database_tag_names))
+
+    @Slot(int)
+    def on_database_tag_names_failed(self, generation: int):
+        """
+        A tag-name query failed (see `DatabaseTagNamesTask.run`): clear the
+        in-flight marker so the next refresh retries. Runs on the GUI
+        thread. Failures for an older generation are discarded.
+        """
+        if generation != self._tag_names_generation:
+            return
+        self._tag_names_inflight_generation = None
 
     @Slot()
     def reset_to_defaults(self):
@@ -351,6 +910,67 @@ class MainWindow(QMainWindow):
         find_and_replace_dialog = FindAndReplaceDialog(
             parent=self, image_list_model=self.image_list_model)
         find_and_replace_dialog.exec()
+
+    @Slot()
+    def show_export_images_dialog(self):
+        export_images_dialog = ExportImagesDialog(
+            parent=self, image_list_model=self.image_list_model,
+            reload_callback=self.reload_directory)
+        export_images_dialog.exec()
+
+    @Slot()
+    def show_find_duplicates_dialog(self):
+        # Imported here (not at the top of the module) so the dialog's
+        # dependencies (numpy in `models.similarity`, imagehash/scipy in the
+        # scan worker — used by its Near Duplicates mode) are only loaded
+        # when the dialog is opened.
+        from dialogs.find_duplicates_dialog import FindDuplicatesDialog
+        find_duplicates_dialog = FindDuplicatesDialog(
+            parent=self, image_list_model=self.image_list_model,
+            reload_callback=self.reload_directory,
+            select_paths_callback=self.select_image_paths)
+        find_duplicates_dialog.exec()
+
+    @Slot(list)
+    def select_image_paths(self, paths: list):
+        """Select the images at `paths` (a list of `Path`) in the image
+        list, driving the multi-image grid preview and the grouped tag
+        view. Called by the Find Duplicates dialog ("Open in image list")."""
+        from pathlib import Path
+        selected_paths = set(paths)
+        # The image list shows the filtered images; select the proxy rows
+        # whose source image is in `paths` (and that pass the filter).
+        selection_model = self.image_list_selection_model
+        proxy_model = self.image_list_model.proxy_image_list_model
+        selection_model.clearSelection()
+        selected_count = 0
+        first_index = None
+        for row in range(proxy_model.rowCount()):
+            proxy_index = proxy_model.index(row, 0)
+            source_index = proxy_model.mapToSource(proxy_index)
+            image = (self.image_list_model.data(source_index,
+                                                Qt.ItemDataRole.UserRole)
+                     if source_index.isValid() else None)
+            if image is not None and image.path in selected_paths:
+                selection_model.select(
+                    proxy_index, QItemSelectionModel.SelectionFlag.Select)
+                selected_count += 1
+                if first_index is None:
+                    first_index = proxy_index
+        if first_index is not None:
+            # Selecting the first match makes it the current image (and
+            # switches the central view to the image viewer).
+            self.image_list.list_view.set_current_image_index(first_index)
+        if selected_count != len(selected_paths):
+            # Some of the paths are not in the (filtered) image list any
+            # more (e.g. the directory reloaded in between).
+            QMessageBox.information(
+                self, 'Find Duplicates',
+                f'{selected_count} of {len(selected_paths)} selected '
+                'images are shown in the image list'
+                + (' (the rest do not match the current filter)'
+                   if proxy_model.rowCount()
+                   < self.image_list_model.rowCount() else ''))
 
     @Slot()
     def show_batch_reorder_tags_dialog(self):
@@ -417,28 +1037,30 @@ class MainWindow(QMainWindow):
         self.redo_action.triggered.connect(self.image_list_model.redo)
         self.redo_action.setDisabled(True)
         edit_menu.addAction(self.redo_action)
-        find_and_replace_action = QAction('Find and Replace...', parent=self)
-        find_and_replace_action.setShortcut(QKeySequence('Ctrl+R'))
-        find_and_replace_action.triggered.connect(
-            self.show_find_and_replace_dialog)
-        edit_menu.addAction(find_and_replace_action)
-        batch_reorder_tags_action = QAction('Batch Reorder Tags...',
-                                            parent=self)
-        batch_reorder_tags_action.setShortcut(QKeySequence('Ctrl+B'))
-        batch_reorder_tags_action.triggered.connect(
-            self.show_batch_reorder_tags_dialog)
-        edit_menu.addAction(batch_reorder_tags_action)
-        remove_duplicate_tags_action = QAction('Remove Duplicate Tags',
+        self.find_and_replace_action = QAction('Find and Replace...',
                                                parent=self)
-        remove_duplicate_tags_action.setShortcut(QKeySequence('Ctrl+D'))
-        remove_duplicate_tags_action.triggered.connect(
+        self.find_and_replace_action.setShortcut(QKeySequence('Ctrl+R'))
+        self.find_and_replace_action.triggered.connect(
+            self.show_find_and_replace_dialog)
+        edit_menu.addAction(self.find_and_replace_action)
+        self.batch_reorder_tags_action = QAction('Batch Reorder Tags...',
+                                                 parent=self)
+        self.batch_reorder_tags_action.setShortcut(QKeySequence('Ctrl+B'))
+        self.batch_reorder_tags_action.triggered.connect(
+            self.show_batch_reorder_tags_dialog)
+        edit_menu.addAction(self.batch_reorder_tags_action)
+        self.remove_duplicate_tags_action = QAction('Remove Duplicate Tags',
+                                                    parent=self)
+        self.remove_duplicate_tags_action.setShortcut(QKeySequence('Ctrl+D'))
+        self.remove_duplicate_tags_action.triggered.connect(
             self.remove_duplicate_tags)
-        edit_menu.addAction(remove_duplicate_tags_action)
-        remove_empty_tags_action = QAction('Remove Empty Tags', parent=self)
-        remove_empty_tags_action.setShortcut(QKeySequence('Ctrl+E'))
-        remove_empty_tags_action.triggered.connect(
+        edit_menu.addAction(self.remove_duplicate_tags_action)
+        self.remove_empty_tags_action = QAction('Remove Empty Tags',
+                                                parent=self)
+        self.remove_empty_tags_action.setShortcut(QKeySequence('Ctrl+E'))
+        self.remove_empty_tags_action.triggered.connect(
             self.remove_empty_tags)
-        edit_menu.addAction(remove_empty_tags_action)
+        edit_menu.addAction(self.remove_empty_tags_action)
 
         view_menu = menu_bar.addMenu('View')
         self.toggle_image_list_action.setCheckable(True)
@@ -462,6 +1084,23 @@ class MainWindow(QMainWindow):
                                            parent=self)
         reset_to_defaults_action.triggered.connect(self.reset_to_defaults)
         view_menu.addAction(reset_to_defaults_action)
+
+        tools_menu = menu_bar.addMenu('Tools')
+        self.export_images_action = QAction('Export Images...', parent=self)
+        self.export_images_action.setShortcut(QKeySequence('Ctrl+Shift+E'))
+        self.export_images_action.triggered.connect(
+            self.show_export_images_dialog)
+        tools_menu.addAction(self.export_images_action)
+        # No keyboard shortcut: taggui-plus ships none either, and the
+        # natural candidates (Ctrl+D, Ctrl+Shift+D) are taken or reserved.
+        # The dialog's module (and its numpy/imagehash dependencies, used by
+        # its Near Duplicates mode) is imported lazily when it is opened, so
+        # they are never loaded at startup.
+        self.find_duplicates_action = QAction('Find Duplicates...',
+                                              parent=self)
+        self.find_duplicates_action.triggered.connect(
+            self.show_find_duplicates_dialog)
+        tools_menu.addAction(self.find_duplicates_action)
 
         help_menu = menu_bar.addMenu('Help')
         open_github_repository_action = QAction('GitHub', parent=self)
@@ -492,7 +1131,8 @@ class MainWindow(QMainWindow):
         self.proxy_image_list_model.filter = filter_
         # Apply the new filter.
         self.proxy_image_list_model.invalidateFilter()
-        if filter_ is None:
+        if (filter_ is None
+                and not self.proxy_image_list_model.filter_duplicates):
             all_tags_list_selection_model = (self.all_tags_editor
                                              .all_tags_list.selectionModel())
             all_tags_list_selection_model.clearSelection()
@@ -508,6 +1148,25 @@ class MainWindow(QMainWindow):
             self.image_list.list_view.set_current_image_index(
                 self.proxy_image_list_model.index(0, 0))
 
+    @Slot(bool)
+    def set_image_list_filter_duplicates(self, filter_duplicates: bool):
+        self.proxy_image_list_model.filter_duplicates = filter_duplicates
+        # Apply the new filter.
+        self.proxy_image_list_model.invalidateFilter()
+        if (self.proxy_image_list_model.filter is None
+                and not filter_duplicates):
+            # All images are shown again: select the previously selected
+            # image in the unfiltered image list.
+            select_index = self.settings.value('image_index', type=int) or 0
+            self.image_list.list_view.set_current_image_index(
+                self.proxy_image_list_model.index(select_index, 0))
+        else:
+            # Select the first image.
+            self.image_list.list_view.set_current_image_index(
+                self.proxy_image_list_model.index(0, 0))
+        self.image_list.update_image_index_label(
+            self.image_list.list_view.currentIndex())
+
     @Slot()
     def save_image_index(self, proxy_image_index: QModelIndex):
         """Save the index of the currently selected image."""
@@ -516,13 +1175,17 @@ class MainWindow(QMainWindow):
         if not proxy_image_index.isValid():
             return
         settings_key = ('image_index'
-                        if self.proxy_image_list_model.filter is None
+                        if (self.proxy_image_list_model.filter is None
+                            and not self.proxy_image_list_model
+                            .filter_duplicates)
                         else 'filtered_image_index')
         self.settings.setValue(settings_key, proxy_image_index.row())
 
     def connect_image_list_signals(self):
         self.image_list.filter_line_edit.textChanged.connect(
             self.set_image_list_filter)
+        self.image_list.filter_duplicates_button.toggled.connect(
+            self.set_image_list_filter_duplicates)
         self.image_list_selection_model.currentChanged.connect(
             self.save_image_index)
         self.image_list_selection_model.currentChanged.connect(
@@ -555,10 +1218,14 @@ class MainWindow(QMainWindow):
         self.image_list_model.modelReset.connect(
             lambda: self.tag_counter_model.count_tags(
                 self.image_list_model.images))
+        self.image_list_model.modelReset.connect(
+            self.update_tag_suggestions)
         self.image_list_model.dataChanged.connect(
             self.on_image_data_changed)
         self.image_list_model.update_undo_and_redo_actions_requested.connect(
             self.update_undo_and_redo_actions)
+        self.image_list_model.directory_load_in_progress_changed.connect(
+            self._set_directory_load_in_progress)
         self.image_list_model.directory_loaded.connect(
             self.on_directory_loaded)
         # Rows are inserted or removed from the proxy image list model when the
@@ -569,8 +1236,11 @@ class MainWindow(QMainWindow):
         self.proxy_image_list_model.rowsRemoved.connect(
             lambda: self.image_list.update_image_index_label(
                 self.image_list.list_view.currentIndex()))
+        # After a delete/move the files have changed on disk: use the fast
+        # refresh path (re-scan and apply the diff) rather than a full
+        # directory reload.
         self.image_list.list_view.directory_reload_requested.connect(
-            self.reload_directory)
+            self.refresh_changed_image_files)
         self.image_list.list_view.tags_paste_requested.connect(
             self.image_list_model.add_tags)
         # Connecting the signal directly without `isVisible()` causes the menu
@@ -777,12 +1447,87 @@ class MainWindow(QMainWindow):
         image tags editor. This matters because a thumbnail is generated for
         every image, which would otherwise recount the tags of every image
         thousands of times.
+
+        When the change came from a single-image update
+        (`update_image_tags` / `update_image_description`, the per-caption
+        path), the model set `_pending_tag_delta` / `_pending_description_only`
+        before emitting `dataChanged`, so the tag counter can be adjusted for
+        just that image (or not at all) instead of recounting every image.
+        A save that refreshed duplicate copies set `_pending_sync_deltas`
+        the same way (both for a completed batch save and, from
+        `update_image_tags`, for the copies a single-image save synced —
+        in the latter case `_pending_tag_delta` and `_pending_sync_deltas`
+        are set together for the same emission). This slot is the only
+        `dataChanged` handler, and the connection is direct (same thread),
+        so the flags are always consumed here.
+
+        While a directory load is in flight, the changed rows are the
+        chunk merges (the images' tags arriving in chunks): the tag counter
+        is left untouched until the load completes (the one full recount
+        happens in `on_directory_loaded`), but the flags are still
+        consumed and the tag editor is reloaded as usual.
         """
         if roles == [Qt.ItemDataRole.DecorationRole]:
             return
-        self.tag_counter_model.count_tags(self.image_list_model.images)
+        image_list_model = self.image_list_model
+        tag_delta = image_list_model._pending_tag_delta
+        description_only = image_list_model._pending_description_only
+        sync_deltas = image_list_model._pending_sync_deltas
+        image_list_model._pending_tag_delta = None
+        image_list_model._pending_description_only = False
+        image_list_model._pending_sync_deltas = None
+        if (image_list_model.directory_load_worker is not None
+                and tag_delta is None and not description_only
+                and not sync_deltas):
+            # A directory load is in progress: these are the chunk merges
+            # (the images' tags arriving in chunks), and the tag counter is
+            # deliberately left untouched until the load completes (the one
+            # full recount happens in `on_directory_loaded`).
+            self.image_tags_editor.reload_image_tags_if_changed(
+                first_changed_index, last_changed_index)
+            return
+        if description_only:
+            # The description changed only: the tag counts are unchanged, so
+            # neither the tag counter nor the tag suggestions need a refresh.
+            pass
+        elif tag_delta is not None or sync_deltas:
+            # Every changed image has a known delta: a single-image update
+            # (`_pending_tag_delta`, from `update_image_tags`) and the
+            # duplicate copies its save refreshed, and/or the duplicate
+            # copies a completed batch save synced (`_pending_sync_deltas`).
+            # Adjust the tag counter per image instead of recounting every
+            # image. The names the save wrote to the database are the tags
+            # of loaded images, which the counter holds once the deltas are
+            # applied (and the suggestions merge starts from it), so the
+            # cached database tag names stay valid -- no invalidation, no
+            # extra database scan.
+            if tag_delta is not None:
+                self.tag_counter_model.apply_tag_delta(*tag_delta)
+            if sync_deltas:
+                for old_tags, new_tags in sync_deltas:
+                    self.tag_counter_model.apply_tag_delta(old_tags, new_tags)
+            self.update_tag_suggestions()
+        else:
+            # Several images changed without known deltas (a batch operation
+            # / undo-redo), or the change did not come from a single-image
+            # update: recount everything. The tag set of the loaded images
+            # may also have changed (a tag renamed or deleted), so drop the
+            # cached database tag names -- the refresh below re-queries them
+            # once.
+            self.tag_counter_model.count_tags(image_list_model.images)
+            self.invalidate_database_tag_names()
         self.image_tags_editor.reload_image_tags_if_changed(
             first_changed_index, last_changed_index)
+
+    @Slot(bool)
+    def on_is_captioning_changed(self, is_captioning: bool):
+        # Defer the All Tags view reset for the duration of the run (see
+        # `TagCounterModel.defer_view_reset`); when the run ends (finished
+        # or canceled), apply the one consolidated reset with the counts
+        # accumulated by the run.
+        self.tag_counter_model.defer_view_reset = is_captioning
+        if not is_captioning:
+            self.tag_counter_model.flush_view_reset()
 
     @Slot()
     def update_image_tags(self):
@@ -884,6 +1629,12 @@ class MainWindow(QMainWindow):
                 if description else
                 self.image_list_model.update_image_tags(image_index, tags)
             )
+        # While a run is in flight, the per-caption counter updates defer
+        # the All Tags view reset (which re-lays out every tag row and
+        # costs tens of milliseconds with a large tag vocabulary), and the
+        # deferred reset is applied once, at the end of the run.
+        self.auto_captioner.is_captioning_changed.connect(
+            self.on_is_captioning_changed)
         self.auto_captioner.caption_generated.connect(
             lambda image_index, *_:
             self.image_tags_editor.reload_image_tags_if_changed(image_index,

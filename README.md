@@ -11,43 +11,133 @@ models.
 ## Features
 
 - Keyboard-friendly interface for fast tagging
-- Tag autocomplete based on your own most-used tags
+- Tag autocomplete based on your own most-used tags (all the tags in the
+  database, no matter which folder is open)
 - Integrated token counter (for Stable Diffusion)
 - Automatic caption and tag generation
 - Description box for free-form, natural language image descriptions
+- Tags and descriptions stored in a local SQLite database by default (or in
+  classic `.txt` caption files), so tags follow each image across folders
+- Duplicate file handling: byte-identical copies are detected in both
+  storage modes, with an `n/k` indicator, a `Duplicates` filter, a
+  `Find Duplicates...` review dialog (for exact and near duplicates),
+  and cleanup actions
+- Background-generated thumbnails with an on-disk cache, so re-opening a
+  folder is fast
 - Caption models that run on llama.cpp, including Gemma 4 31B and Qwen 3.8 27B
 - Batch tag operations for renaming, deleting, and sorting tags
 - Tagging near-identical (variant) images together, with a synchronized grid preview
 - Advanced image list filtering
+- Image list sorting by path, name, file size, resolution, tag count,
+  token count, and more, in ascending or descending order
+- Loading large folders in the background with a progress bar, so the image
+  list fills in while you wait
+- An optional `WxH` resolution badge on each thumbnail in the image list
 
 ## Installation
 
-The easiest way to use the application is to download the latest release from
-the [releases page](https://www.github.com/jhc13/taggui/releases).
-Choose the appropriate file for your operating system, extract it wherever you
-want, and run the executable file inside.
-You may have to install [7-Zip](https://www.7-zip.org/download.html) to
-extract the files if you don't have it on your system.
+This fork does not yet publish prebuilt releases, so you install it by running it
+from source.
 
-- macOS users: There is no macOS release because it requires a device running
-  the OS, and I do not have one. You can still install and run the program
-  manually (see below).
+### 1. Install Python
+
+Install **Python 3.12** (recommended; 3.11 also works) from
+[python.org](https://www.python.org/downloads/).
+On Windows, tick the box that says **"Add Python to PATH"** before clicking
+Install.
+
+### 2. Get the code
+
+Download this repository (the green **Code** button on the GitHub page, then
+**Download ZIP**) and extract it somewhere you want to keep the app, or
+`git clone` it if you prefer.
+
+### 3. Create a virtual environment and install the dependencies
+
+A virtual environment is a private folder that holds this app's Python
+libraries so they don't interfere with anything else on your computer.
+Open a terminal, go into the app folder, and run:
+
+**On Windows (PowerShell):**
+
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+> If the activate command fails with a message about scripts being disabled,
+> run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, answer `Y`,
+> then try the activate command again.
+
+**On macOS / Linux:**
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+The first install downloads several gigabytes, because it includes the
+runtimes for automatic captioning (PyTorch, Hugging Face transformers,
+llama.cpp, and ONNX Runtime).
+
+> If the Auto-Captioner cannot start a llama.cpp model (Gemma 4 / Qwen 3.8)
+> and its console says the CUDA runtime libraries could not be loaded, the
+> environment is missing the nvidia CUDA packages (for example because
+> torch resolved to a CPU build). Delete the virtual environment, create a
+> fresh one, and run `pip install -r requirements.txt` again.
+
+### 4. Run the app
+
+From the app folder, run:
+
+```
+python taggui/run_gui.py
+```
+
+(Run it this way, not as `python -m taggui.run_gui`.)
+
 - Linux users: You may need to install `libxcb-cursor0`.
   (See [this Stack Overflow answer](https://stackoverflow.com/a/75941575).)
 
-Alternatively, you can install manually by cloning this repository and
-installing the dependencies in `requirements.txt`.
-Run `taggui/run_gui.py` to start the program.
-Python 3.12 is recommended, but Python 3.11 should also work.
+## Testing
+
+The repository includes a test suite (`tests/`) that runs headless, no
+display, GPU, or network needed.
+From the app folder, with the virtual environment activated:
+
+```bash
+pip install -r requirements-dev.txt  # once: the test dependencies
+python -m pytest                     # the fast suite (the default)
+python -m pytest -m ""               # all tests, including the slow scans
+```
+
+The fast suite reports code coverage on every run and fails if it drops
+below the configured floor.
+To generate a browsable HTML coverage report:
+
+```bash
+python -m pytest --cov-report=html:coverage_html
+```
+
+then open `coverage_html/index.html` in a browser.
 
 ## Usage
 
 Load the directory containing your images by clicking the `Load Directory`
 button in the center of the window (or `File` -> `Load Directory`).
-Tags are loaded from `.txt` files in the directory with the same names as the
-images.
-Any changes you make to the tags are also automatically saved to these `.txt`
-files.
+By default, tags and descriptions are loaded from, and saved to, a local
+SQLite database (see [Tag and description storage](#tag-and-description-storage)).
+You can also store them in `.txt` files next to the images instead.
+
+When you load (or reload) a folder, its images load in the background in
+chunks rather than all at once. While a load is in flight, a progress bar
+appears under the `Selection mode` row in the `Images` pane: indeterminate
+while the file list is being scanned, then a running count of the images
+loaded, for example `1,200 / 5,000 images loaded (24%)`. The list fills in
+row by row as each chunk finishes, so you can start browsing and tagging as
+soon as the first images arrive.
 
 ### Image Description
 
@@ -55,15 +145,59 @@ Each image also has an `Image Description` box in the `Image Tags` pane,
 below the tag list.
 It is intended for free-form, natural language descriptions that do not need
 to be divided into tags.
-Descriptions are saved automatically in the same `.txt` file as the tags:
-the tags first, then a blank line, then the description.
+Descriptions are saved automatically together with the tags: in the database
+by default, or, in text-file storage mode, in the same `.txt` file as the tags
+(the tags first, then a blank line, then the description).
 You can also direct generated captions into the description by choosing one
 of the description options in the `Caption position` setting in the
 Auto-Captioner pane (for example, `Overwrite the description`).
 
+## Image caching
+
+When you load a directory, TagGUI generates the thumbnails for the image list
+in the background, so you can start tagging right away.
+Each thumbnail it generates is also saved to an on-disk **thumbnail cache**,
+so the next time you open the folder TagGUI reads the cached thumbnails
+instead of decoding the — often much larger — original images again.
+This is what makes re-opening a large folder fast: the first time you open
+it, the cache fills in quietly in the background, and every open after that
+is fast.
+
+A few details worth knowing:
+
+- The cache is keyed by the **content** of the image (the same hash that
+  identifies it for [tag storage](#tag-and-description-storage)).
+  That means identical images in different folders share one cached
+  thumbnail (see [Duplicate files](#duplicate-files)), and a cached
+  thumbnail can never be stale: as soon as an image file's bytes change, its
+  thumbnail is generated again.
+- The cache is a disposable optimization.
+  Every entry can always be regenerated from the original image, so clearing
+  the cache is always safe.
+- The cache works in **both storage modes**. In text-file mode the database
+  is used only for the content hashes that key the cache (never for the tags
+  or description, which stay in the caption files) — so the database
+  location matters in text-file mode, too.
+
+The cache is stored in your platform's cache directory:
+
+- Windows: `%LOCALAPPDATA%\taggui-describe\thumbnails`
+- macOS: `~/Library/Caches/taggui-describe/thumbnails`
+- Linux: `~/.cache/taggui-describe/thumbnails`
+
+You can adjust its size and clear it in `File` -> `Settings`:
+
+- **`Thumbnail cache max size (MB)`** — the maximum size of the cache
+  (default `4096` MB, i.e. 4 GiB, which holds the 200-px thumbnails of tens
+  of thousands of images).
+  Once the cache grows past the limit, the least recently used thumbnails are
+  removed at the next startup.
+- **`Clear Thumbnail Cache...`** — deletes all cached thumbnails right away.
+  They are regenerated as needed the next time their images are shown.
+
 ## Tagging variant images
 
-<img src='images/screenshot-variant-tagging.png' alt='Variant tagger workflow' with='100%'>
+<img src='images/screenshot-variant-tagging.png' alt='Variant tagger workflow' width='100%'>
 
 Many datasets contain **sets of near-identical images** — the same base picture
 with small differences (a changed expression, color, or accessory).
@@ -269,8 +403,8 @@ apply:
 - `tag:`: Images that have the filter term as a tag
     - `tag:cat` will match images with the tag `cat`.
 - `caption`: Images that contain the filter term in the caption
-    - The caption is the list of tags as a single string, as it appears in the
-      `.txt` file.
+    - The caption is the list of tags as a single string, the tags joined by
+      the tag separator.
     - `caption:cat` will match images that have `cat` anywhere in the
       caption. For example, images with the tag `orange cat` or the
       tag `catastrophe`.
@@ -351,6 +485,51 @@ tag `orange` or the tag `white`.
 You can nest parentheses and operators to create arbitrarily complex filters.
 </details>
 
+## Image list sorting
+
+The `Images` pane has a **`Sort by`** row, below the `Selection mode` row,
+that reorders the image list. The combo box offers these fields:
+
+- `Path` (the default) — the file's full path
+- `Name` — the file name
+- `Modified` — the file's last modification date
+- `Created` — the file's creation date
+- `File size` — the size of the image file on disk
+- `Resolution` — the image's pixel dimensions
+- `Tag count` — the number of tags on the image
+- `Token count` — the Stable Diffusion token count of the caption (the same
+  count the token counter in the `Image Tags` pane shows)
+- `Description` — the length of the image's description
+
+The button to the right of the combo box toggles the sort direction:
+`↑` (ascending, the default) or `↓` (descending).
+Your field and direction choices are remembered, so the next folder you
+load is sorted the same way as soon as its images are in.
+
+Changing the sort re-sorts the loaded images immediately, and your current
+image and selection are put back where the new order puts them (images the
+filter is hiding are skipped). A `Token count` sort on a large folder can
+take a moment: the token counts of images that don't have one yet are
+computed in the background, and the list is sorted as soon as they are done.
+
+## Resolution badge
+
+Each thumbnail in the `Images` pane can show a small **`WxH`** label — the
+image's pixel dimensions, for example `1024x576` — in its bottom-left corner
+on a rounded, semi-transparent dark background, so you can spot
+low-resolution images at a glance. The badge is shown by default and is
+skipped for images whose size is not known yet or that have no thumbnail.
+
+The badge's appearance is adjusted in `File` -> `Settings`, and the changes
+are applied immediately (no restart is needed):
+
+- **`Show resolution badge`** (on by default) — turns the badge on or off.
+- **`Resolution badge text size (pt)`** — the size of the badge text
+  (default `10`).
+- **`Resolution badge background transparency (%)`** — how see-through the
+  badge's background is (default `55`; `0` is fully solid, `100` is
+  invisible).
+
 ## Controls
 
 - ⭐ Previous / next image: `Ctrl`+`Up` / `Down` (just `Up` / `Down` also works
@@ -380,7 +559,7 @@ You can nest parentheses and operators to create arbitrarily complex filters.
 
 - Add a tag: Type the tag into the `Add Tag` box and press `Enter`
 - ⭐ Add the first tag suggested by autocomplete: `Ctrl`+`Enter`
-- Add a tag to multiple images: Select the images in the image list add
+- Add a tag to multiple images: Select the images in the image list and add
   the tag
 - Delete a tag: Select the tag and press `Delete`
 - Rename a tag: Double-click the tag, or select the tag and press `F2`
@@ -410,11 +589,315 @@ described in [Tagging variant images](#tagging-variant-images):
 - Rename all instances of a tag: Double-click the tag, or select the tag and
   press `F2`
 
-The `Edit` menu contains additional features for batch tag operations, such as
-`Find and Replace` (`Ctrl`+`R`) and `Batch Reorder Tags` (`Ctrl`+`B`).
+The `Edit` menu contains additional features for batch tag operations:
+`Find and Replace` (`Ctrl`+`R`), `Batch Reorder Tags` (`Ctrl`+`B`),
+`Remove Duplicate Tags` (`Ctrl`+`D`), and `Remove Empty Tags` (`Ctrl`+`E`).
+All of these can be undone and redone (`Ctrl`+`Z` / `Ctrl`+`Y`).
+The `File` menu contains `Load Directory` (`Ctrl`+`L`), `Reload Directory`
+(`F5` or `Ctrl`+`Shift`+`L`), `Settings` (`Ctrl`+`Alt`+`S`), and `Exit`
+(`Ctrl`+`W`).
+The `Tools` menu contains `Export Images...` (see
+[Export Images](#export-images)) and `Find Duplicates...` (see
+[Find Duplicates](#find-duplicates)).
+
+## Tag and description storage
+
+By default, TagGUI stores each image's tags and description in a local SQLite
+database file, rather than in a `.txt` file next to the image.
+Images are identified by the **content** of the file (a hash of its bytes),
+not by its name or location.
+That means an image retrieves the same tags and description no matter which
+folder you open it from, and renaming, moving, or copying the file does not
+lose its tags.
+
+The Add Tag box's autocomplete is drawn from the entire database as well, so
+every tag you have ever used is offered as a suggestion, no matter which
+folder is open. The count shown next to each suggestion is how many images in
+the currently loaded folder use that tag, so the tags you are using most in
+this folder sort first and tags that exist only in the database sort last
+with a count of zero.
+(In text-file storage mode, suggestions are limited to the tags in the
+currently loaded folder.)
+
+Existing `.txt` caption files are not ignored: when an image has no record in
+the database yet and a caption file sits next to it, its tags and description
+are imported into the database automatically.
+Importing is additive only — it never overwrites an existing record.
+
+The storage mode and the database location can be changed in
+`File` -> `Settings`:
+
+- **`Tags and descriptions storage`** — `SQLite database` (the default) or
+  `Text files next to images` (the classic behavior: one `.txt` file per
+  image, with the tags first, then a blank line, then the description).
+  Switching backends moves no data by default. The confirmation dialog offers
+  a *Migrate and override* option, which imports the tags and descriptions of
+  the currently loaded images into the database — or writes them to caption
+  files, when switching to text files — overwriting the existing data for
+  those images.
+  Note that even in text-file mode the same database is still used: to cache
+  the content hashes of your images, which key the thumbnail cache and drive
+  [duplicate detection](#duplicate-files).
+  Your tags and description never touch it in that mode.
+- **`Database location`** — by default, the database is created at:
+  - Linux: `~/.local/share/taggui-describe/taggui-describe.sqlite3`
+  - Windows: `%LOCALAPPDATA%\TagGUI-Describe\taggui-describe.sqlite3`
+  - macOS: `~/Library/Application Support/TagGUI-Describe/taggui-describe.sqlite3`
+
+  Choose a different location with `Select...` (or restore the default with
+  `Default`).
+  If a database already exists at the old location, it is moved to the new
+  location; if one already exists at the new location, you choose whether to
+  overwrite it with the old database or to keep the existing one.
+- **`Clear Database...`** — permanently deletes all tags and descriptions
+  stored in the database. The database file itself stays in place and remains
+  usable, and your image files (and, in text-file storage mode, your `.txt`
+  caption files) are not affected.
+  Deleting the database file directly has the same effect on the stored data.
+
+## Export Images
+
+Use **`Tools` -> `Export Images...`** to copy the images you are working on
+into an output folder.
+This is useful for sharing a dataset with someone who does not use TagGUI.
+
+- **Scope** — which images to export: `All images`, `Filtered images`, or
+  `Selected images`.
+- **Image files** — how the image files themselves are placed in the output
+  folder: `Copy` (the default), `Symlink`, or `Hard link`.
+- **Move images** — unchecked by default. When checked, each original is
+  removed from its current folder to the Recycle Bin after the export, so it
+  can be recovered. A confirmation warning is shown before the originals are
+  deleted.
+  - The original is only removed if the export succeeded; a failed export
+    keeps it.
+  - An image exported into its own folder is never removed — it is the only
+    copy. The same is true when the output folder is that folder reached
+    through a symlinked directory.
+  - `Copy`: the output folder gets a copy of the data, and the original is
+    removed.
+  - `Symlink`: a regular file is exported as a real copy, since a link would
+    dangle once the original is gone. A source that is itself a symlink is
+    still exported as a link — only the link is removed, its target is
+    untouched.
+  - `Hard link`: the output folder gets a hard link of the data. A source
+    that is a symlink is linked through its target, so only the link is
+    removed; a broken symlink fails the export and keeps its original.
+- **Output folder** — where to export to (choose one with `Browse...`).
+- **Write tags to text files** — checked by default: each exported image gets
+  its tags and description written to a `.txt` file next to it.
+  Uncheck it to export the image files only.
+
+If two images would land on the same file name, the later ones are renamed
+(`cat.jpg`, `cat_1.jpg`, ...) so that nothing is overwritten.
+Images with no tags and no description do not get a caption file.
+
+## Duplicate files
+
+TagGUI detects duplicates in **both storage modes**: among the loaded images,
+two or more files with **byte-for-byte identical content** are duplicates of
+each other.
+(This is separate from [variant images](#tagging-variant-images), which are
+*near*-identical files that keep their own tags.)
+
+What duplicates do depends on the storage mode:
+
+- In **database storage mode** the copies share one tag record (tags are tied
+  to the **content** of the file — see [Tag and description
+  storage](#tag-and-description-storage)), so they always show the same tags
+  and description, and editing one copy updates the other copies
+  automatically.
+- In **text-file storage mode** each copy keeps its own caption file, so the
+  copies do not follow each other automatically.
+  To apply a tag change to all copies, use `Select Duplicates` and then any
+  batch operation on the selection.
+
+TagGUI makes duplicates easy to spot and clean up:
+
+- **`n/k` indicator** — each duplicate image shows an amber `n/k` marker to
+  the right of its file name, where `n` is the position of that copy among
+  the duplicates and `k` is the total number of duplicate files (for example,
+  `2/3`). Hovering an image shows the same information, for example
+  "Duplicate: 2 of 3 files have identical content".
+- **`Duplicates` button** — an icon of two overlapping images, in the
+  `Images` pane, on the `Selection mode` row. Click it to show only images
+  that have at least one other loaded file with identical content, and click
+  it again to show everything.
+- **`Select Duplicates`** — right-click a duplicate image to select every
+  visible copy of it at once.
+- **`Delete Duplicates...`** — right-click one copy of a set of
+  duplicates to keep it: every other loaded copy of the same file — along
+  with any `.txt` caption files next to them — is moved to the trash. No
+  selection is needed, and copies hidden by a filter are deleted too. A
+  confirmation dialog lists exactly which files are kept and which are
+  deleted.
+
+## Find Duplicates
+
+Use **`Tools` -> `Find Duplicates...`** to review groups of duplicate
+images side by side and clean them up.
+The **`Mode`** dropdown (remembered between sessions) switches the
+dialog between two kinds of duplicates:
+
+- **`Duplicates`** (the default) finds loaded images with
+  **byte-for-byte identical content** — the same file saved more than
+  once.
+  Scanning uses the same content hash the app already computes for
+  [duplicate detection](#duplicate-files), so it is instant even for
+  large folders — no image is re-read or decoded — and it runs
+  automatically when the dialog opens.
+- **`Near Duplicates`** finds images that *look alike* — near-identical
+  files, such as generations of the same prompt with small variations —
+  using a perceptual hash of each image's contents.
+  Pressing **`Scan`** hashes every image that has no cached hash yet
+  (each such image is decoded once; later scans use the cache).
+  - **`Max pHash difference`** (0–100, default `6`) — images join a
+    group when their perceptual hashes differ by at most this many bits,
+    so lower is stricter. Moving the slider changes nothing until you
+    press `Scan` again.
+  - **`Match mirrored versions`** — also compare the left-right flipped
+    version of each image, so a mirrored copy is grouped with its
+    original.
+    Like the slider, it takes effect on the next `Scan`.
+  - **`Clear similarity cache`** — delete the cached perceptual hashes,
+    so the next scan re-decodes and re-hashes every image.
+    (Ignored groups are kept.)
+
+Grouping in `Near Duplicates` mode is non-transitive: an image joins a
+group only if it is within the threshold of that group's
+**representative** (the image the group is built around), so a chain of
+mutually similar images is not collapsed into one giant group.
+
+**`Scope`** — which images to scan: `All images`, `Filtered images`, or
+`Selected images` (remembered between scans).
+
+### Choosing the images to keep
+
+Each group shows its images as cards with their name, resolution, file
+size, modified date and tag count.
+The cleanup actions below apply to the images you do **not** keep, so
+pick the keepers first:
+
+- **Clicking anywhere on a card** (except its thumbnail) changes that
+  image's kept state: in `Duplicates` mode it selects the image as the
+  group's keeper, in `Near Duplicates` mode it toggles the image's
+  `Keep` check box.
+- In **`Duplicates`** mode each group keeps **exactly one** image.
+  The cards carry an exclusive **`Keep`** radio, checked on the image
+  picked by the keep rule (below) when the group is built; the kept
+  image is marked **Kept** and the others **Identical file**.
+- In **`Near Duplicates`** mode a group can keep **one or more**
+  images — or none: uncheck them all to act on the whole group.
+  The cards carry **`Keep`** check boxes, checked on the images you
+  previously kept (or on the group's representative if you haven't
+  made any picks in the group yet), and the **`Select all`**
+  button in a group's header keeps every image of the group at once.
+  Each card also shows how far the image is from the representative
+  (`pHash difference: N / 256`, or `mirrored: N / 256` when the
+  mirrored version is the better match).
+  - **`Shift`+click a card** to make that image the group's *only*
+    kept image: it is checked and every other image of the group is
+    unchecked.
+- Kept images are outlined in the group.
+  In **`Near Duplicates`** mode your kept choices are **remembered by
+  the image's content** (the same hash that identifies the file for
+  [tag storage](#tag-and-description-storage)), so they survive
+  closing and reopening the dialog, switching modes, and a new scan:
+  each group is re-seeded from your remembered picks (an image you
+  explicitly kept stays kept, one you explicitly un-kept stays
+  un-kept, and otherwise the group's representative is kept). When you
+  delete or move images, their remembered picks are forgotten, so a
+  stale decision cannot resurface for a byte-identical file you load
+  later (`Clear group data` forgets them all at once).
+  In **`Duplicates`** mode your kept choices live in the dialog only
+  — a new scan or a mode switch resets them — but they survive the
+  rest of the dialog's regrouping (toggling `Show ignored`, re-applying
+  a threshold), so you can keep adjusting picks while you work through
+  the list.
+
+**`Keep in each group`** — how the kept image is picked automatically:
+`Largest resolution`, `Largest file`, `Newest file` or `Oldest file`
+(compares the modified date shown on each image), or `Most tags`.
+**`Apply to all groups`** re-picks the keeper in every group: in
+`Duplicates` mode it re-checks the keep rule's pick, in `Near
+Duplicates` mode it resets each group to the single best image under
+the rule (unchecking the other images you had kept).
+
+### Cleaning up
+
+The **`Other images:`** buttons act on every non-kept image of every
+group that is not ignored, and each group's header carries its own
+**`Delete (n)`** and **`Move (n)`** buttons that do the same for that
+one group alone (`n` is how many of the group's images are not kept —
+uncheck all the group's `Keep` boxes to act on the whole group).
+Everything below applies to both:
+
+- **`Delete to Recycle Bin`** / a group's **`Delete (n)`** — moves the
+  images (and any `.txt` caption files next to them) to the Recycle Bin.
+- **`Move to folder...`** / a group's **`Move (n)`** — moves them to a
+  folder you choose. Existing files are never overwritten (a colliding
+  name gets a numeric suffix, `b.jpg`, `b_1.jpg`, ...), captions travel
+  with their images, and a caption shared by two images is copied
+  rather than moved, so the image that stays keeps its tags.
+- **`Tag as "duplicate"`** — tags the images `duplicate` for later
+  review (a global action only; there is no per-group version of it).
+
+**`Copy the tags of the other images to the kept image`** — checked,
+the tags of the images being deleted, moved or tagged are copied to
+the kept image first — to *every* kept image, when a group keeps
+several.
+In `Duplicates` mode with database storage, this option and `Tag as
+"duplicate"` are disabled, because the copies of an exact duplicate
+share one tag record there: tagging one copy would tag every copy of
+the group.
+(`Near Duplicates` groups are different files with different records,
+so both work in every storage mode there.)
+
+After a delete or move, the main image list is reloaded in the
+background. The `Other images:` buttons also clear the dialog's
+results — click `Scan` again to check what remains. A group's own
+buttons remove only that group from the list (your place in the list is
+preserved), so you can work through the groups one by one; the other
+groups stay until you click `Scan`.
+
+### Ignoring groups
+
+- **`Ignore this group (leave all its images untouched)`** — the
+  checkbox in each group's header excludes the whole group from the
+  action buttons.
+  The ignore is remembered, so the group comes back ignored on the
+  next scan.
+- **`Show ignored`** (on by default) keeps ignored groups visible in
+  the list, rendered in black and white so they clearly read as "not
+  to be acted on"; with it off, an ignored group is hidden from the
+  list right away.
+- **`Clear group data`** — forget every ignored group and every
+  remembered keep selection (both modes), and clear the current results:
+  the next scan starts from a blank slate. The cached perceptual hashes
+  are kept, so the next scan re-decodes nothing.
+
+### Looking at a group
+
+- **Click a thumbnail** to open a large viewer of the group (clicking
+  anywhere else on the card changes that image's kept state): zoom
+  with the mouse wheel or `+`/`-` (also `Ctrl`+`+`/`Ctrl`+`-`), drag to
+  pan, and `0`/`Ctrl`+`0` or a double-click to reset the view (stepping
+  through the group keeps the zoom, so the same detail can be
+  compared).
+  `←`/`→` step through the group, `G` toggles a grid of the whole
+  group (a double-click or `Enter` opens the shown cell in the single
+  view), `K` or `Enter` keeps the shown image — or un-keeps it, in
+  `Near Duplicates` mode — back in the results, `F11` toggles full
+  screen, and `Esc` leaves full screen or closes the viewer.
+- Mouse-wheel scrolling over a group's row scrolls the results list;
+  `Shift`+wheel scrolls along the row.
+- Large results are shown in pages (**`Show next 100 groups`** button),
+  and large groups show their first 12 images until you expand them
+  with the **`+N more`** tile.
 
 ## Acknowledgments
 
-The "tagging variant images" feature was developed with reference to code in
-[taggui-plus](https://github.com/Overtime-Artist/taggui-plus#tagging-variant-images)
+The "tagging variant images" feature and the Find Duplicates dialog were
+developed with reference to code in
+[tagui-plus](https://github.com/Overtime-Artist/taggui-plus#tagging-variant-images)
 by Overtime-Artist.

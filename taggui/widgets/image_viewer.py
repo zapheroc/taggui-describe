@@ -33,7 +33,7 @@ SMOOTH_RENDER_DELAY_MS = 80
 # enough to be noticeable, so the already-decoded list thumbnail is shown
 # upscaled as an instant placeholder until the sharp decode arrives. Smaller
 # images decode fast enough that a placeholder would only cause a blur flash.
-PLACEHOLDER_MIN_PIXELS = 8_000_000
+PLACEHOLDER_MIN_PIXELS = 2_500_000
 # Synchronized grid preview (shown when multiple images are selected).
 # Each selected image is composited into one large pixmap that the normal
 # zoom/pan machinery then scales, so zooming into a cell shows real detail
@@ -385,6 +385,10 @@ class ImageViewer(QWidget):
     def __init__(self, proxy_image_list_model: ProxyImageListModel):
         super().__init__()
         self.proxy_image_list_model = proxy_image_list_model
+        # A model reset (a directory load, a sort, ...) invalidates every
+        # stored proxy index, so the grid must be torn down with it (see
+        # _on_model_reset).
+        self.proxy_image_list_model.modelReset.connect(self._on_model_reset)
         # Full-resolution images (and grid cells) are loaded on background
         # threads so that image decoding never blocks the GUI thread (which
         # made image navigation slow with large images).
@@ -772,7 +776,8 @@ class ImageViewer(QWidget):
         return placeholder
 
     @Slot()
-    def load_image(self, proxy_image_index: QModelIndex):
+    def load_image(self, proxy_image_index: QModelIndex,
+                   preserve_view: bool = False):
         if self._grid_mode:
             # A grid is being shown for a multi-image selection; ignore
             # single-image loads until the grid is torn down via exit_grid().
@@ -795,10 +800,14 @@ class ImageViewer(QWidget):
         # directory is loading).
         if image is None:
             return
-        # Reset zoom/scroll state immediately (image load happens async).
-        self.zoom_factor = 1.0
-        self.scroll_area.horizontalScrollBar().setValue(0)
-        self.scroll_area.verticalScrollBar().setValue(0)
+        # Reset zoom/scroll state immediately (image load happens async),
+        # unless the caller wants the current view kept (the Find
+        # Duplicates preview, so the same detail can be compared across a
+        # group).
+        if not preserve_view:
+            self.zoom_factor = 1.0
+            self.scroll_area.horizontalScrollBar().setValue(0)
+            self.scroll_area.verticalScrollBar().setValue(0)
         # Start async decode; _on_image_loaded fires when done. Show the list
         # thumbnail upscaled as an instant placeholder for large images.
         placeholder = self._get_thumbnail_placeholder(proxy_image_index, image)
@@ -838,6 +847,21 @@ class ImageViewer(QWidget):
             return
         self._render_grid(proxy_indices, current_position, cell_cap,
                           preserve_view=True, recenter_current=True)
+
+    @Slot()
+    def _on_model_reset(self):
+        """Tear the grid down when the model is reset.
+
+        A reset invalidates every stored proxy index: one used after the
+        reset still passes `isValid()` and `model()` checks, but its
+        internal pointer dangles and dereferencing it segfaults (the proxy
+        rebuilds its row mapping). The grid keeps its indices in
+        `_grid_proxy_indices`, so a grid-cell `loaded` signal queued before
+        the reset would dereference them on delivery — instead, drop the
+        grid now. The selection sync (or a sort's selection restore)
+        re-enters it with fresh indices; a grid that was not showing is
+        left alone by `exit_grid`."""
+        self.exit_grid()
 
     def exit_grid(self):
         """Leave grid mode. The caller should then load the single image."""
@@ -996,6 +1020,11 @@ class ImageViewer(QWidget):
         for proxy_index in window_indices:
             image: Image = self.proxy_image_list_model.data(
                 proxy_index, Qt.ItemDataRole.UserRole)
+            # `data()` returns None for an index that is invalid or that
+            # points past the end of the model (e.g. a stale index across a
+            # directory load); skip it rather than dereference it.
+            if image is None:
+                continue
             path_string = str(image.path)
             if path_string in seen:
                 continue
@@ -1139,6 +1168,11 @@ class ImageViewer(QWidget):
         for position, proxy_index in enumerate(window_indices):
             image: Image = self.proxy_image_list_model.data(
                 proxy_index, Qt.ItemDataRole.UserRole)
+            # `data()` returns None for an index that is invalid or that
+            # points past the end of the model (e.g. a stale index across a
+            # directory load); leave that cell out rather than dereference it.
+            if image is None:
+                continue
             is_marked = str(image.path) in self._grid_marked_paths
             if is_marked:
                 marked_count += 1

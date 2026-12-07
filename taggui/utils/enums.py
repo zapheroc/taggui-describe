@@ -13,6 +13,18 @@ class SortOrder(str, Enum):
     DESCENDING = 'Descending'
 
 
+class ImageListSortBy(str, Enum):
+    PATH = 'Path'
+    NAME = 'Name'
+    MODIFIED_TIME = 'Modified time'
+    CREATED_TIME = 'Created time'
+    FILE_SIZE = 'File size'
+    RESOLUTION = 'Image resolution'
+    TAG_COUNT = 'Tag count'
+    TOKEN_COUNT = 'Token count'
+    DESCRIPTION_LENGTH = 'Description length'
+
+
 class CaptionPosition(str, Enum):
     BEFORE_DESCRIPTION = 'Insert before the description'
     AFTER_DESCRIPTION = 'Insert after the description'

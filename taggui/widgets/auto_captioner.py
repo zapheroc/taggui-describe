@@ -3,10 +3,11 @@ import importlib.util
 from pathlib import Path
 from enum import StrEnum
 
-from PySide6.QtCore import (QModelIndex, QObject, QRunnable, QSize, Qt,
-                            QThreadPool, Signal, Slot)
-from PySide6.QtGui import (QFontMetrics, QIcon, QPainter, QPainterPath,
-                           QPalette, QPixmap, QTextCursor)
+from PySide6.QtCore import (QModelIndex, QObject, QRunnable, QSettings,
+                            QSize, Qt, QThreadPool, Signal, Slot)
+from PySide6.QtGui import (QFontMetrics, QIcon, QMouseEvent, QPainter,
+                           QPainterPath, QPalette, QPaintEvent, QPen,
+                           QPixmap, QTextCursor)
 from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFormLayout,
                                QFrame, QHBoxLayout, QLabel, QMessageBox,
                                QPlainTextEdit, QProgressBar, QScrollArea,
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFormLayout,
 
 from auto_captioning.captioning_thread import CaptioningThread
 from auto_captioning.model_subprocess_manager import ModelSubprocessManager
-from auto_captioning.models_list import MODELS, get_model_class
+from auto_captioning.models_list import MODELS, get_setting_groups
 from dialogs.caption_multiple_images_dialog import CaptionMultipleImagesDialog
 from models.image_list_model import ImageListModel
 from utils.big_widgets import TallPushButton
@@ -32,6 +33,13 @@ from auto_captioning.settings_group import SettingGroup
 
 BITSANDBYTES_AVAILABLE = importlib.util.find_spec('bitsandbytes') is not None
 
+# The prompt box's default and minimum heights, in text lines. The grip strip
+# under the box is dragged up/down to resize it to whatever height the user
+# wants (the saved height is in pixels; the line count only sets the
+# default/minimum, so it adapts to the user's font size).
+PROMPT_DEFAULT_LINES = 4
+PROMPT_MIN_LINES = 2
+
 
 def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
     """
@@ -46,6 +54,79 @@ def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
                  + document.documentMargin() * 2
                  + text_edit.frameWidth() * 2)
     text_edit.setFixedHeight(height)
+
+
+class PromptResizeGrip(QFrame):
+    """The thin full-width strip under the prompt box.
+
+    Dragged up/down to resize the prompt box to any height (clamped to
+    `PROMPT_MIN_LINES` lines); the height is persisted when the drag ends,
+    so the box reopens in the size the user left it in.
+    """
+
+    def __init__(self, text_edit: QPlainTextEdit, settings: QSettings,
+                 parent: QWidget | None = None):
+        super().__init__(parent)
+        self.text_edit = text_edit
+        self.settings = settings
+        self.setFixedHeight(8)
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.setToolTip('Drag up or down to resize the prompt box. '
+                        'The box remembers its height.')
+        # The drag floor, in pixels (calibrated from a line count so it
+        # adapts to the user's font size).
+        set_text_edit_height(self.text_edit, PROMPT_MIN_LINES)
+        self._min_height = self.text_edit.minimumHeight()
+        # The saved height (in pixels) wins over the default; a missing or
+        # non-positive value falls back to the default line count.
+        saved = self.settings.value('prompt_box_height', type=int)
+        if saved is None or saved <= 0:
+            set_text_edit_height(self.text_edit, PROMPT_DEFAULT_LINES)
+        else:
+            self._apply_height(saved)
+        self._drag_start_global_y: int | None = None
+        self._drag_start_height: int | None = None
+
+    def _apply_height(self, height: int):
+        self.text_edit.setFixedHeight(max(height, self._min_height))
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            # Track the drag in *global* coordinates: as the box grows, this
+            # widget moves down with it, so widget-relative deltas would
+            # compound (the grip would run away from the cursor).
+            self._drag_start_global_y = event.globalPosition().toPoint().y()
+            # `setFixedHeight` sets min=max synchronously, so the minimum
+            # height is exactly the box's current height.
+            self._drag_start_height = self.text_edit.minimumHeight()
+            self.grabMouse()
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        if self._drag_start_global_y is not None:
+            delta = (event.globalPosition().toPoint().y()
+                     - self._drag_start_global_y)
+            self._apply_height(self._drag_start_height + delta)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self._drag_start_global_y is not None):
+            self._drag_start_global_y = None
+            self._drag_start_height = None
+            self.releaseMouse()
+            self.settings.setValue(
+                'prompt_box_height', self.text_edit.minimumHeight())
+            event.accept()
+
+    def paintEvent(self, event: QPaintEvent):
+        painter = QPainter(self)
+        painter.setPen(QPen(self.palette().color(QPalette.ColorRole.Mid)))
+        x0 = self.width() // 2 - 8
+        x1 = self.width() // 2 + 8
+        for y in (2, 4, 6):
+            painter.drawLine(x0, y, x1, y)
+        painter.end()
 
 
 class HorizontalLine(QFrame):
@@ -101,14 +182,24 @@ class CaptionSettingsForm(QVBoxLayout):
         self._register(self.basic_settings_form,
                        self.caption_position_combo_box, label='Caption position', group=None)
 
-        # Prompt.
+        # Prompt. The box is short by default; the thin strip under it is
+        # dragged up/down to resize the box to whatever height the user
+        # wants (the size is remembered, like every other setting).
         self.prompt_text_edit = SettingsPlainTextEdit(key='prompt')
         self.prompt_text_edit.setPlaceholderText(
             'Default prompt in use. Write a custom prompt here.')
         self.prompt_text_edit.setToolTip("You can use {tags}, {name}, or {directory}/{folder} to inject data into the prompt.")
-        set_text_edit_height(self.prompt_text_edit, 4)
+        self.prompt_resize_grip = PromptResizeGrip(self.prompt_text_edit,
+                                                   self.settings)
+        # The grip and the box share one container so the per-model row
+        # visibility (the taggers have no prompt row) hides both together.
+        self.prompt_box = QWidget()
+        prompt_box_layout = QVBoxLayout(self.prompt_box)
+        prompt_box_layout.setContentsMargins(0, 0, 0, 0)
+        prompt_box_layout.addWidget(self.prompt_text_edit)
+        prompt_box_layout.addWidget(self.prompt_resize_grip)
         self._register(self.basic_settings_form,
-                       self.prompt_text_edit, SettingGroup.PROMPT)
+                       self.prompt_box, SettingGroup.PROMPT)
 
         # Caption start.
         self.caption_start_line_edit = SettingsLineEdit(key='caption_start')
@@ -178,6 +269,15 @@ class CaptionSettingsForm(QVBoxLayout):
         self.toggle_advanced_settings_button = QPushButton(
             'Show Advanced Settings')
         self.toggle_advanced_settings_button.setCheckable(True)
+        # Like the form labels above, this button must not pin the form's
+        # minimum width, or the scroll area's horizontal scrollbar reappears
+        # at the dock's narrowest widths. `QPushButton` cannot word-wrap (nor
+        # can `QToolButton` in this Qt), so instead let the button shrink
+        # below its text width: the dock itself cannot get narrower than the
+        # "Start Auto-Captioning" button row below the scroll area, and that
+        # row is wider than this button's text, so the text always fits in
+        # practice — the reduced minimum only affects the layout math.
+        self.toggle_advanced_settings_button.setMinimumWidth(100)
         self.toggle_advanced_settings_button.clicked.connect(
             self.toggle_advanced_settings)
         self.addWidget(self.toggle_advanced_settings_button)
@@ -186,6 +286,13 @@ class CaptionSettingsForm(QVBoxLayout):
         # Advanced settings
         # ------------------------------------------------------------------
         self.advanced_settings_form = QFormLayout()
+        # Like the basic form above, let rows wrap the field under the
+        # label in a narrow dock. Without this the form's minimum width is
+        # the widest label plus the widest field (the Seed row's
+        # 10-digit spin box pins it), so the scroll area's horizontal
+        # scrollbar appears at the dock's narrowest widths.
+        self.advanced_settings_form.setRowWrapPolicy(
+            QFormLayout.RowWrapPolicy.WrapAllRows)
         self.advanced_settings_form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft)
         self.advanced_settings_form.setFieldGrowthPolicy(
@@ -329,11 +436,29 @@ class CaptionSettingsForm(QVBoxLayout):
         self.show_settings_for_model(self.model_combo_box.currentText())
 
     @staticmethod
+    def _form_label(label_text: str) -> QLabel:
+        """A word-wrapping form label.
+
+        A plain label's minimum width is its full text width, so the
+        longest label pins the whole form's minimum width and the dock's
+        scroll area shows a horizontal scrollbar as soon as the dock is
+        narrower than that — long before the dock itself stops shrinking.
+        A wrapping label's minimum width is its longest word, so a narrow
+        dock reflows the labels onto multiple lines instead (the form's
+        minimum width is then just the longest word plus the field's
+        minimum), and the labels render on one line whenever there is
+        room, exactly like before.
+        """
+        label = QLabel(label_text)
+        label.setWordWrap(True)
+        return label
+
+    @staticmethod
     def _position_label(label_text: str, field: QWidget, label_position: LabelPosition = LabelPosition.BESIDE) -> QWidget:
         """Stack a label besides its field inside a single widget so it can be
         added to a QFormLayout as one spanning row (label-above layout), regardless
         of the form's row-wrap policy."""
-        label = QLabel(label_text)
+        label = CaptionSettingsForm._form_label(label_text)
         if label_position is LabelPosition.ABOVE:
             layout = QVBoxLayout()
             layout.setContentsMargins(0, 0, 0, 0)
@@ -364,7 +489,7 @@ class CaptionSettingsForm(QVBoxLayout):
             if label is None:
                 sub_form.addRow(field)
             else:
-                sub_form.addRow(label, field)
+                sub_form.addRow(self._form_label(label), field)
         container = QWidget()
         container.setLayout(sub_form)
         self._register(self.basic_settings_form, container, group,
@@ -389,7 +514,7 @@ class CaptionSettingsForm(QVBoxLayout):
             form.addRow(field)
             registered_field = field
         else:
-            form.addRow(label, field)
+            form.addRow(self._form_label(label), field)
             registered_field = field
         self.registered_rows.append(
             (form, registered_field, group, is_advanced))
@@ -401,10 +526,11 @@ class CaptionSettingsForm(QVBoxLayout):
         model_id = self.model_combo_box.currentText()
         if not model_id:
             return None
-        model_class = get_model_class(model_id)
-        if model_class is None:
-            return None
-        return model_class.get_setting_groups()
+        # `get_setting_groups` mirrors `get_model_class`'s dispatch but returns
+        # the group set without importing the model class, so constructing this
+        # widget (at app startup) does not load the selected backend's heavy
+        # libraries (torch, transformers, onnxruntime, ...).
+        return get_setting_groups(model_id)
 
     def get_local_model_paths(self) -> list[str]:
         models_directory_path = self.settings.value(
@@ -631,6 +757,11 @@ class ModelUnloadTask(QRunnable):
 
 class AutoCaptioner(QDockWidget):
     caption_generated = Signal(QModelIndex, str, list)
+    # Emitted when a captioning run starts or ends (the run ends on
+    # `captioning_thread.finished`, which also fires on cancel). The main
+    # window uses it to defer the All Tags view reset for the duration of
+    # the run (see `TagCounterModel.defer_view_reset`).
+    is_captioning_changed = Signal(bool)
 
     def __init__(self, image_list_model: ImageListModel,
                  image_list: ImageList):
@@ -777,11 +908,28 @@ class AutoCaptioner(QDockWidget):
         self._update_eject_button_state()
 
     def set_is_captioning(self, is_captioning: bool):
+        if self.is_captioning == is_captioning:
+            return
         self.is_captioning = is_captioning
         button_text = ('Cancel Auto-Captioning' if is_captioning
                        else 'Start Auto-Captioning')
         self.start_cancel_button.setText(button_text)
         self._update_eject_button_state()
+        self.is_captioning_changed.emit(is_captioning)
+
+    @Slot()
+    def _on_captioning_thread_finished(self):
+        self.set_is_captioning(False)
+        # Re-enable the button as "Start" once the run is over — except
+        # while a directory load is in flight, when a load-triggered
+        # cancel raced the load's start: then the load's end re-enables
+        # the button (as "Cancel" if a run is still in flight, as "Start"
+        # otherwise), and re-enabling now would let a run start against
+        # the placeholder rows.
+        if self.image_list_model.directory_load_worker is None:
+            self.start_cancel_button.setEnabled(True)
+        else:
+            self.start_cancel_button.setEnabled(False)
 
     @Slot(str)
     def update_console_text_edit(self, text: str):
@@ -867,12 +1015,10 @@ class AutoCaptioner(QDockWidget):
             self.caption_generated)
         self.captioning_thread.progress_bar_update_requested.connect(
             self.progress_bar.setValue)
-        self.captioning_thread.finished.connect(
-            lambda: self.set_is_captioning(False))
         self.captioning_thread.finished.connect(restore_stdout_and_stderr)
         self.captioning_thread.finished.connect(self.progress_bar.hide)
         self.captioning_thread.finished.connect(
-            lambda: self.start_cancel_button.setEnabled(True))
+            self._on_captioning_thread_finished)
         if show_alert_when_finished:
             self.captioning_thread.finished.connect(self.show_alert)
         # Redirect `stdout` and `stderr` so that the outputs are displayed in

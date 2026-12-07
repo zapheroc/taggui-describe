@@ -49,6 +49,11 @@ class AllTagsList(QListView):
             self.handle_selection_change)
 
     def mousePressEvent(self, event: QMouseEvent):
+        # A captioning run defers the tag counter's view reset (see
+        # `TagCounterModel.defer_view_reset`): apply it first so the rows
+        # below map to the current tags, and so the selection this click
+        # changes still refers to the tags being displayed.
+        self.all_tags_editor.flush_counter_view()
         click_action = (self.all_tags_editor.click_action_combo_box
                         .currentText())
         if click_action == ClickAction.ADD_TO_SELECTED:
@@ -65,15 +70,22 @@ class AllTagsList(QListView):
         if event.key() not in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             super().keyPressEvent(event)
             return
+        # Capture the selection BEFORE applying the deferred view reset
+        # (see `mousePressEvent`): the reset clears the selection, so
+        # reading it after the flush would see nothing and swallow the
+        # press — and the pre-reset indexes are invalidated by the reset
+        # anyway (a pre-reset index still passes `isValid()` but
+        # `data()` on it crashes), so the data is captured first too.
+        # The flush still runs for an empty selection: every interaction
+        # with the pane applies the pending reset.
         selected_indices = self.selectedIndexes()
+        selected_pairs = [index.data(Qt.ItemDataRole.UserRole)
+                          for index in selected_indices]
+        self.all_tags_editor.flush_counter_view()
         if not selected_indices:
             return
-        tags = []
-        tags_count = 0
-        for selected_index in selected_indices:
-            tag, tag_count = selected_index.data(Qt.ItemDataRole.UserRole)
-            tags.append(tag)
-            tags_count += tag_count
+        tags = [pair[0] for pair in selected_pairs]
+        tags_count = sum(pair[1] for pair in selected_pairs)
         question = (f'Delete {tags_count} {pluralize("instance", tags_count)} '
                     f'of ')
         if len(tags) < 10:
@@ -94,7 +106,15 @@ class AllTagsList(QListView):
             return
         if not selected.indexes():
             return
+        # Capture the tag BEFORE applying the deferred view reset: the
+        # reset invalidates the selection's indexes (a pre-reset index
+        # still passes `isValid()` but `data()` on it crashes), and the
+        # value is the tag the user actually had selected (the reset
+        # rebuilds the same rows, so the string stays valid). Keyboard
+        # selection changes have no preceding mouse press, so the reset
+        # is applied here (see `mousePressEvent`).
         selected_tag = selected.indexes()[0].data(Qt.ItemDataRole.EditRole)
+        self.all_tags_editor.flush_counter_view()
         self.image_list_filter_requested.emit(selected_tag)
 
     def copy_selected_tags_to_clipboard(self) -> bool:
@@ -104,11 +124,20 @@ class AllTagsList(QListView):
         copy was handled here instead of falling back to copying every tag of
         the selected image(s).
         """
+        # Capture the selection BEFORE applying the deferred view reset
+        # (see `mousePressEvent`): the reset clears the selection, so
+        # reading it after the flush would see nothing and make this fall
+        # back to the wrong payload — and the pre-reset indexes are
+        # invalidated by the reset anyway (a pre-reset index still passes
+        # `isValid()` but `data()` on it crashes), so the tags are
+        # captured first too. The flush still runs for an empty selection:
+        # every interaction with the pane applies the pending reset.
         ordered_indices = sorted(self.selectedIndexes(),
                                  key=lambda index: index.row())
         selected_tags = [str(index.data(Qt.ItemDataRole.EditRole))
                          for index in ordered_indices
                          if index.data(Qt.ItemDataRole.EditRole)]
+        self.all_tags_editor.flush_counter_view()
         if not selected_tags:
             return False
         QApplication.clipboard().setText(
@@ -179,6 +208,17 @@ class AllTagsEditor(QDockWidget):
             self.set_selection_mode)
         self.set_selection_mode(self.click_action_combo_box.currentText())
         self.sort_tags()
+        # A double-click opens the inline tag editor, whose delegate reads
+        # the row's data: apply the deferred view reset first so the editor
+        # is pre-filled with the tag the row currently shows.
+        self.all_tags_list.doubleClicked.connect(self.flush_counter_view)
+
+    @Slot()
+    def flush_counter_view(self):
+        # Apply the tag counter's view reset if a captioning run deferred
+        # it, so the list and its selection map to the current tags (see
+        # `TagCounterModel.flush_view_reset`).
+        self.tag_counter_model.flush_view_reset()
 
     @Slot()
     def sort_tags(self):
