@@ -1044,8 +1044,9 @@ def remove_ignored_group(db_path: Path, group_key: str) -> None:
 def clear_group_ignores(db_path: Path) -> int:
     """
     Delete all the rows of the `ignored_similarity_groups` table of the
-    database at `db_path` (the "Clear group ignores" action). The `phash`
-    cache is kept. Return the number of rows that were cleared.
+    database at `db_path` (the dialog's "Clear group data" action
+    composes this with `clear_similarity_kept`). The `phash` cache is
+    kept. Return the number of rows that were cleared.
     """
     connection = _connect(db_path)
     try:
@@ -1133,6 +1134,26 @@ def remove_similarity_kept(db_path: Path,
                 'DELETE FROM similarity_kept_images WHERE hash = ?',
                 [(hash,) for hash in content_hashes])
             return cursor.rowcount
+    finally:
+        connection.close()
+
+
+def clear_similarity_kept(db_path: Path) -> int:
+    """
+    Delete all the rows of the `similarity_kept_images` table of the
+    database at `db_path` (the "Clear group data" action). The `phash`
+    cache is kept, as is the `ignored_similarity_groups` table (the
+    dialog clears it separately). Return the number of rows that were
+    cleared.
+    """
+    connection = _connect(db_path)
+    try:
+        with connection:
+            cleared_count = connection.execute(
+                'SELECT COUNT(*) FROM similarity_kept_images'
+            ).fetchone()[0]
+            connection.execute('DELETE FROM similarity_kept_images')
+        return cleared_count
     finally:
         connection.close()
 

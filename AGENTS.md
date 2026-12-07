@@ -388,7 +388,9 @@ appended to `_MIGRATIONS`, each step in its own transaction, all DDL
   an `ignored_similarity_pairs` table (the pairwise "never group these two
   together" exclusions, removed with the per-pair ignore feature); the v5
   step drops it again (`DROP TABLE IF EXISTS` — a no-op for databases that
-  migrated to the current v4, which never had it).
+  migrated to the current v4, which never had it). "Clear group data"
+  wipes it (together with the `similarity_kept_images` keep picks),
+  keeping the `phash` cache.
 - `similarity_kept_images(hash TEXT PRIMARY KEY, kept INTEGER NOT NULL)`
   (v6) — the dialog's remembered keep picks (Near Duplicates mode only),
   keyed by the image's content hash. Three states: **no row** = default
@@ -403,7 +405,9 @@ appended to `_MIGRATIONS`, each step in its own transaction, all DDL
   into one `update_similarity_kept` connection. No foreign key to `images`,
   like the `phash` cache and ignored groups: in text-file storage mode no
   `images` record exists for the content, and orphan rows are bounded by
-  the destructive actions.
+  the destructive actions. "Clear group data" wipes the whole table at
+  once (the dialog also clears its in-memory `_kept_picks` mirror), so a
+  rescan re-seeds every group from the representative default.
 
 **Semantics to preserve:**
 - `SqliteStorage.load_image` stats the file, resolves its content hash from
@@ -544,7 +548,24 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   therefore the groups' persisted keys — runs at the *applied*
   threshold (the slider's value at the last scan or fast regroup,
   `_applied_threshold`), never at the live slider value. "Clear
-  similarity cache" wipes the `phash` rows only.
+  similarity cache" wipes the `phash` rows **and drops the dialog's
+  in-memory scan state** (`_reset_near_scan_state`): the next "Scan"
+  must be a full rescan (re-decode + re-hash), not the fast in-memory
+  regroup — the regroup would serve the stale neighbor lists and never
+  rebuild the cache. The shown results (already-built cards) are kept
+  until that rescan; regroup paths early-return on the empty state.
+  "Clear group data" (both modes, replacing the old "Clear group
+  ignores") is the counterpart: it wipes the persisted group dismissals
+  **and** the remembered keep picks (`clear_group_ignores` +
+  `clear_similarity_kept`), clears the dialog's in-memory mirrors
+  (`_ignored_groups`, `_kept_picks` — the latter is what made keep
+  picks survive an ordinary "Clear group ignores"), and clears the
+  current results (`_clear_results` + actions disabled): a blank slate,
+  no in-place regroup — the next "Scan" re-seeds every group from the
+  defaults and, in Near Duplicates mode, from the kept `phash` cache
+  (no re-decode). The button is disabled while a scan runs (a clear
+  mid-scan would let the finish handler restore the groups on top of
+  the blank slate), like the scan and clear-cache buttons.
 - **Keep rules** — `Largest resolution`, `Largest file`, `Newest file`,
   `Oldest file` (a missing mtime can never be picked by a file-date rule:
   the "newest" rule maps it to the oldest possible date, the "oldest" rule
@@ -583,7 +604,11 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   database: records are keyed by content (a moved file's stale `hash_cache`
   row is simply re-resolved on the next load). Both destructive actions
   then call the dialog's `reload_callback` (`MainWindow.reload_directory`,
-  the fast diff path) and clear their results — no auto-rescan.
+  the fast diff path) — no auto-rescan. The global buttons clear all
+  results (and the last scan's in-memory state in Near Duplicates mode);
+  the per-group ones remove only the acted-on group's box and **keep**
+  the scan state, so the remaining groups regroup live (see "Per-group
+  Delete/Move" below).
 - **Ignore / show ignored** — the group's "Ignore this group (leave all
   its images untouched)" **checkbox** (checked when the group is ignored;
   toggling it ignores/un-ignores) persists a dismissal in
@@ -643,7 +668,8 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   is
   unreachable (the whole
   box, header included, is hidden), so un-ignoring it means toggling
-  "Show ignored" back on (rebuild) or "Clear group ignores". While the
+  "Show ignored" back on (rebuild) or "Clear group data" (the next
+  "Scan" then shows the group). While the
   group is shown ignored, its header (title and its controls) stays
   normal and fully usable, so it can still be un-ignored or opened as a
   selection.
@@ -730,13 +756,54 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   the box in place via `_hide_group_cards` (scroll/focus preserved, the
   other boxes untouched), (3) calls `reload_callback` as the global
   actions do, and (4) sets the status to the summary plus "The remaining
-  groups are still shown — click \"Scan\" to refresh." (or "No groups are
-  left — click \"Scan\" to look again." for the last group, whose removal
-  also disables the global action buttons via `_hide_group_cards`). The
-  remaining groups' cards keep showing the old model data until the next
-  scan, deliberately: every later action on them rebuilds its paths and
-  lookup from the current model, and the picks are content-keyed. The
-  button labels, tooltips and enabled state are managed by
+  groups are still shown." (or "No groups are left — click \"Scan\" to
+  look again." for the last group, whose removal also disables the global
+  action buttons via `_hide_group_cards`). Unlike the global actions, the
+  per-group finish keeps the last scan's in-memory state, so the remaining
+  groups stay fully usable — every regroup (the "Show ignored" toggle, a
+  "Scan" press) re-derives the grouping instead of refusing.
+  `_perform_delete` / `_perform_move` record the removed source paths in
+  `_pending_removed_paths`: the directory reload (started by the finish
+  method) drops them from the model asynchronously and may land before
+  *or* after the next regroup. Every regroup heals the set first
+  (`_heal_pending_removed_paths` intersects it with the current in-scope
+  paths — an entry the reload already dropped is stale: a byte-identical
+  file loaded later is a fresh image, and its default state must apply)
+  and the regroup excludes the surviving entries, so the removed files
+  never resurrect with stale cards, before or after the reload lands. In
+  Near Duplicates mode the regroup runs `seed_group` on the scan's own
+  neighbor lists and seed ordering (captured by the scan task as
+  `_seed_meta` — per compact position the area, size and path of the
+  first in-scope copy — so the grouping never depends on the current
+  model list), then materializes each group's members against the
+  current in-scope images (`_hash_to_images` maps every in-scope content
+  hash to its current `Image` copies in model order, excluding the
+  pending paths; `_make_group` builds the member dicts from those
+  copies): a deleted or moved copy drops out (a move into a subfolder of
+  the loaded directory re-enters the group under its new path once the
+  reload has added it back), a group left with fewer than 2 images drops
+  out, and if the seed's content is gone entirely the first surviving
+  member (the original member order) becomes the representative
+  (`distance=None`), and the other members' displayed differences are
+  re-measured from it — a direct Hamming computation over the scan's
+  cached pHash values (`_pair_distance`, the same direct/min-mirror rule
+  as the scan's distance pass, so it also covers pairs beyond the
+  scanned threshold; the representative's tooltip notes that the members
+  were within the threshold of the original representative). The group
+  keys are unchanged — they name the seed's
+  content hash and the applied threshold, identical to the original
+  scan's — so a group's persisted dismissal and kept picks stay attached
+  to it across the regroup (a re-formed group re-seeds its kept state
+  from the remembered picks). In Duplicates mode the regroup re-filters
+  each scanned group's members to the images still in scope and not
+  pending removal and drops the groups left with fewer than 2 (a
+  per-group delete of a twin pair leaves its keeper alone) — the same
+  stale-resurrection fix. The regroup is in-memory only (no file is
+  re-read, no database row is touched); its extra cost is one O(n)
+  in-scope pass (measured ~6–7 % over the pre-change regroup — a few ms
+  at 20k images — the threshold filter and `seed_group` terms are
+  unchanged). The button labels, tooltips and enabled state are managed
+  by
   `_GroupCards._update_action_buttons` (enabled iff
   `dialog._actions_enabled and not ignored and n > 0`), called from
   `_populate` (the header is built before the kept state is seeded, so

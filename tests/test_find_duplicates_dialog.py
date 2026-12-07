@@ -578,6 +578,7 @@ class TestDuplicatesAutoScan:
         assert not dialog.mode_combo_box.isEnabled()
         assert not dialog.scan_button.isEnabled()
         assert not dialog.clear_cache_button.isEnabled()
+        assert not dialog.clear_data_button.isEnabled()
 
         # Finish the scan by hand (a canned payload): every control is
         # re-enabled.
@@ -586,6 +587,7 @@ class TestDuplicatesAutoScan:
         assert dialog.mode_combo_box.isEnabled()
         assert dialog.scan_button.isEnabled()
         assert dialog.clear_cache_button.isEnabled()
+        assert dialog.clear_data_button.isEnabled()
 
 
 class TestExactScanFailure:
@@ -645,6 +647,7 @@ class TestExactScanFailure:
         assert dialog.mode_combo_box.isEnabled()
         assert dialog.scan_button.isEnabled()
         assert dialog.clear_cache_button.isEnabled()
+        assert dialog.clear_data_button.isEnabled()
         assert messages == [('Find Duplicates', 'The scan failed: boom')]
 
 
@@ -949,23 +952,34 @@ def _populate_distinct(directory, specs):
 
 
 def _synth_near_scan(dialog, threshold, links=None, mirrored=False,
-                     neighbors=None, hashes=None, hash_rows=None):
+                     neighbors=None, hashes=None, phashes=None,
+                     mirror_phashes=None):
     """Record a completed Near Duplicates scan in the dialog's in-memory
     state (the `_on_near_scan_finished` bookkeeping, synthesized).
 
     `hashes` are the distinct content hashes the scan produced (one
     `_hashes_keys` entry each; by default one per model image, which must
-    all be distinct), `hash_rows` maps each of them to its model rows
-    (by default `[its own index]`), and the neighbor lists are the pair
-    links of `links` at or below `threshold` — or `neighbors` given
-    explicitly, for the one-way links the mirror option produces (the
-    pair distance is not symmetric then)."""
+    all be distinct), and the neighbor lists are the pair links of `links`
+    at or below `threshold` — or `neighbors` given explicitly, for the
+    one-way links the mirror option produces (the pair distance is not
+    symmetric then). `phashes` are the 256-bit pHash values the scan
+    cached per distinct content (aligned with `hashes`; the real scan
+    always sets them — the default all-zeros keeps the length invariant
+    only, pass real values when a test asserts on distances re-measured
+    from them, e.g. after the representative's content was deleted), and
+    `mirror_phashes` the mirrored pHash values (the mirror option). The
+    seed meta (one (area, size, path) per hash, from the content's first
+    in-scope copy) is derived from the model, the way the real scan
+    captures it from its own list copy."""
     model = dialog.image_list_model
     if hashes is None:
         hashes = [image.content_hash for image in model.images]
         assert len(set(hashes)) == len(hashes), 'needs distinct contents'
-        if hash_rows is None:
-            hash_rows = {hash: [row] for row, hash in enumerate(hashes)}
+    if phashes is None:
+        phashes = [0] * len(hashes)
+    assert len(phashes) == len(hashes)
+    if mirror_phashes is not None:
+        assert len(mirror_phashes) == len(hashes)
     if neighbors is None:
         neighbors = [[] for _ in hashes]
         for (i, j), distance in dict(links or {}).items():
@@ -973,14 +987,23 @@ def _synth_near_scan(dialog, threshold, links=None, mirrored=False,
                 neighbors[i].append((j, distance, False))
                 neighbors[j].append((i, distance, False))
     stats = {}
+    seed_meta = []
+    for content_hash in hashes:
+        first = next(image for image in model.images
+                     if image.content_hash == content_hash)
+        width, height = (first.dimensions or (0, 0))
+        stat = first.path.stat()
+        seed_meta.append(((width or 0) * (height or 0), stat.st_size,
+                          str(first.path)))
     for image in model.images:
         stat = image.path.stat()
         stats[image.path] = (stat.st_size, stat.st_mtime_ns)
     dialog._neighbors = neighbors
-    dialog._hashes = []
-    dialog._mirrors = None
+    dialog._hashes = list(phashes)
+    dialog._mirrors = (list(mirror_phashes)
+                       if mirror_phashes is not None else None)
     dialog._hashes_keys = hashes
-    dialog._hash_rows = hash_rows
+    dialog._seed_meta = seed_meta
     dialog._stats = stats
     dialog._skipped_count = 0
     dialog._scanned_count = len(model.images)
@@ -989,9 +1012,6 @@ def _synth_near_scan(dialog, threshold, links=None, mirrored=False,
     dialog._applied_threshold = threshold
     dialog._scanned_mirrored = mirrored
     dialog._scanned_paths = frozenset(image.path for image in model.images)
-    # A real `_start_near_scan` records the full model's path set too.
-    dialog._scanned_model_paths = frozenset(
-        image.path for image in model.images)
 
 
 class TestNearGrouping:
@@ -1174,6 +1194,16 @@ class TestNearGrouping:
                   dialog._group_cards[0].card_labels}
         assert labels[model.images[0].path] == 'mirrored: 2 / 256'
         assert labels[model.images[1].path] == '<b>Representative</b>'
+        # The representative's tooltip is the normal one (its content is
+        # still the seed's — the degenerate wording appears only in a
+        # regroup after the seed's content is gone).
+        rep_label = next(relation for relation, _info, member in
+                         dialog._group_cards[0].card_labels
+                         if _member_image(member).path
+                         == model.images[1].path)
+        assert rep_label.toolTip() == (
+            'This image is the group\'s representative: every other '
+            'member of the group is within the threshold of its pHash.')
 
     def test_extra_copies_of_the_representative(self, make_dialog,
                                                 load_images):
@@ -1196,7 +1226,6 @@ class TestNearGrouping:
         _synth_near_scan(
             dialog, 10,
             hashes=content,
-            hash_rows={content[0]: [0, 1], content[1]: [2]},
             neighbors=[[(1, 2, False)], [(0, 2, False)]])
         dialog._apply_grouping()
 
@@ -1430,20 +1459,34 @@ class TestNearKeptPicks:
         assert dialog._kept_picks == {}
 
 
-# --- The near-scan state and a model that changed behind the dialog -----------
+# --- Regrouping over a model that changed behind the dialog -------------------
 #
-# In Near Duplicates mode the cached neighbor lists and row indexes index
-# the model list AS OF SCAN TIME, while the dialog's own destructive
-# actions reload the directory (the fast-diff path) and remove rows behind
-# the modal dialog. Regrouping over that stale state (the "Show ignored"
-# toggle, "Clear group ignores") resolved stale row indexes: an IndexError
-# when the removed row was in front, or groups built from the wrong images
-# when it was behind. A destructive action resets the scan state (so the
-# regroup is simply unavailable), and `_apply_grouping` refuses to regroup
-# over a model that no longer matches the scan's.
+# A per-group destructive action removes the acted-on group's box in place
+# and starts the directory reload (the fast-diff path) — which lands in
+# the model asynchronously, possibly after the user has already regrouped
+# (the "Show ignored" toggle, a "Scan" press). The regroup is a
+# pure re-derivation: the grouping runs on the scan's own neighbor lists
+# and seed ordering (captured at scan time), and every group's members are
+# re-materialized against the CURRENT in-scope images, excluding the
+# images the action removed until the reload has dropped them (the
+# `_pending_removed_paths` set, healed against the model on every
+# regroup). The groups' persisted keys (the seed's content hash and the
+# applied threshold) are identical to the original scan's, so the
+# persisted ignore dismissals and kept picks stay attached.
 
 
-class TestNearScanStateAfterModelChange:
+def _simulate_reload(model, directory, added=(), removed=()):
+    """Apply a fast-diff refresh the way the asynchronous reload would:
+    drop `removed` from the model and append `added` (fresh `Image`
+    objects for the files now on disk)."""
+    model.apply_refresh_result(RefreshResult(
+        directory,
+        [Image(path=image.path, dimensions=image.dimensions,
+               content_hash=image.content_hash) for image in added],
+        set(removed), {}))
+
+
+class TestRegroupAfterPerGroupAction:
     @staticmethod
     def _two_group_dialog(make_dialog, load_images):
         """A shown near-mode dialog whose synthesized scan grouped four
@@ -1458,49 +1501,452 @@ class TestNearScanStateAfterModelChange:
         assert len(dialog._groups) == 2
         return dialog, model
 
-    def test_per_group_delete_resets_the_scan_state(
-            self, make_dialog, load_images, trash_stub, stubbed_dialogs):
+    def test_per_group_delete_keeps_the_scan_state(self, make_dialog,
+                                                   load_images, trash_stub,
+                                                   stubbed_dialogs):
         dialog, model = self._two_group_dialog(make_dialog, load_images)
-        assert dialog._scanned_model_paths is not None
+        group_cards = dialog._group_cards[0]
+        _kept, others = dialog._keeper_pair(group_cards)
+        deleted_paths = {image.path for image in others}
 
-        dialog._group_cards[0]._on_group_delete()
+        group_cards._on_group_delete()
 
         # The acted-on group is removed in place (the other one is still
-        # shown), the reload ran — and the cached pHash state (the
-        # neighbor lists, hashes and row indexes that index the model as
-        # of the scan) is invalidated: the reload removed rows behind
-        # this dialog, so it must not be re-resolved by a later regroup.
+        # shown) and the reload ran — but the cached pHash state (the
+        # neighbor lists, hashes and seed meta) is kept: a regroup over
+        # it is a live re-derivation (see the next test), not a refusal.
         assert len(dialog._group_cards) == 1
         assert dialog._reloads == [1]
-        assert dialog._neighbors == []
-        assert dialog._hashes_keys == []
-        assert dialog._hash_rows == {}
-        assert dialog._scanned_model_paths is None
+        assert len(dialog._neighbors) == len(model.images)
+        assert dialog._hashes_keys == [image.content_hash
+                                       for image in model.images]
+        assert len(dialog._seed_meta) == len(model.images)
+        # The deleted image's path is pending removal until the reload
+        # drops it from the model.
+        assert dialog._pending_removed_paths == deleted_paths
 
-    def test_regroup_refuses_a_model_that_changed_since_the_scan(
-            self, make_dialog, load_images):
+    def test_regroup_after_per_group_delete_before_the_reload(self,
+                                                              make_dialog,
+                                                              load_images,
+                                                              trash_stub,
+                                                              stubbed_dialogs):
+        # The original repro: a per-group delete leaves the reload
+        # unlanded (the model still lists the deleted file), and the
+        # "Show ignored" toggle regroups — the deleted image must not
+        # reappear, and the other group must be untouched.
         dialog, model = self._two_group_dialog(make_dialog, load_images)
+        group_cards = dialog._group_cards[0]
+        _kept, others = dialog._keeper_pair(group_cards)
+        deleted_paths = {image.path for image in others}
+        other_key = next(group.group_key for group in dialog._groups
+                         if group is not group_cards.group)
 
-        # Simulate the reload a destructive action performs: one row
-        # disappears from the model (the fast-diff path) while the cached
-        # scan state still indexes the old model list.
-        removed = model.images[0].path
-        model.apply_refresh_result(
-            RefreshResult(removed.parent, [], {removed}, {}))
+        group_cards._on_group_delete()
+        assert len(dialog._group_cards) == 1
 
-        # Toggling "Show ignored" regroups from the cached state: it must
-        # refuse instead of resolving the stale row indexes (the pre-fix
-        # IndexError). The second toggle hits the now-empty neighbor
-        # lists and leaves the cleared state alone.
+        # The reload has not landed: the model still lists the deleted
+        # file, but the regroup excludes it. Toggling "Show ignored"
+        # off/on re-groups from the cached state.
+        assert any(image.path in deleted_paths
+                   for image in model.images)
         dialog.show_ignored_check_box.setChecked(False)
         dialog.show_ignored_check_box.setChecked(True)
 
+        assert len(dialog._groups) == 1
+        remaining = dialog._groups[0]
+        assert remaining.group_key == other_key
+        paths = {_member_image(member).path
+                 for member in _group_members(remaining)}
+        assert deleted_paths.isdisjoint(paths)
+        assert len(paths) == 2
+        # The remaining group's box is the one that was already shown.
+        assert dialog._group_cards[0].group.group_key == other_key
+
+    def test_regroup_self_heals_after_the_reload_lands(self, make_dialog,
+                                                       load_images,
+                                                       trash_stub,
+                                                       stubbed_dialogs):
+        # Once the reload has dropped the deleted file, the pending
+        # entry is stale (a byte-identical file loaded later is a fresh
+        # image) and heals away: the regroup no longer needs it, and the
+        # set is empty again.
+        dialog, model = self._two_group_dialog(make_dialog, load_images)
+        group_cards = dialog._group_cards[0]
+        _kept, others = dialog._keeper_pair(group_cards)
+        (pending,) = {image.path for image in others}
+
+        # Delete the first group's non-kept member (the representative
+        # of the pair is kept, so exactly one path is removed).
+        group_cards._on_group_delete()
+        assert dialog._pending_removed_paths == {pending}
+
+        # The reload lands: the deleted file leaves the model.
+        _simulate_reload(model, pending.parent, removed=[pending])
+        assert pending not in {image.path for image in model.images}
+
+        # The next regroup heals the stale entry.
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+        assert dialog._pending_removed_paths == set()
+        # The deleted group is left with its keeper alone and is
+        # dropped; the other group is untouched.
+        assert len(dialog._groups) == 1
+        paths = {_member_image(member).path
+                 for member in _group_members(dialog._groups[0])}
+        assert pending not in paths
+
+    def test_regroup_after_the_reload_moved_a_copy_into_the_directory(
+            self, make_dialog, load_images, monkeypatch, stubbed_dialogs):
+        # A move into a subfolder of the loaded directory: after the
+        # reload, the moved file is back in scope under its new path, and
+        # the regroup re-materializes the group with it (the group key is
+        # unchanged — it names the seed's content, not any path).
+        directory_holder = {}
+
+        def populate(directory):
+            directory_holder['path'] = directory
+            _populate_distinct(
+                directory, [('a.png', (64, 48)), ('b.png', (200, 100))])
+
+        model = load_images(populate)
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10, links={(0, 1): 2})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        group_key = dialog._groups[0].group_key
+        a, b = model.images[0], model.images[1]
+        assert b.path.name == 'b.png'  # the larger one: the representative
+
+        # Move a.png (the non-kept one) into a subfolder of the loaded
+        # directory.
+        destination = directory_holder['path'] / 'moved'
+        destination.mkdir()
+
+        class _FakeFileDialog:
+            @staticmethod
+            def getExistingDirectory(parent, title, directory):
+                return str(destination)
+
+        monkeypatch.setattr(fdd, 'QFileDialog', _FakeFileDialog)
+        dialog._group_cards[0]._on_group_move()
+
+        assert not a.path.exists()
+        new_path = destination / a.path.name
+        assert new_path.exists()
+        assert b.path.exists()  # the kept one is untouched
+        assert dialog._pending_removed_paths == {a.path}
+
+        # The reload lands: the old path is gone, the new one is back.
+        new_image = Image(path=new_path, dimensions=a.dimensions,
+                          content_hash=a.content_hash)
+        _simulate_reload(model, directory_holder['path'],
+                         added=[new_image], removed=[a.path])
+        assert a.path not in {image.path for image in model.images}
+        assert new_path in {image.path for image in model.images}
+
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.group_key == group_key
+        paths = {_member_image(member).path
+                 for member in _group_members(group)}
+        assert paths == {b.path, new_path}
+
+    def test_regroup_resurrects_a_group_with_its_picks(self, make_dialog,
+                                                       load_images,
+                                                       trash_stub,
+                                                       stubbed_dialogs):
+        # A group that keeps two of its three images: after the per-group
+        # delete of the third, the "Show ignored" toggle re-forms the
+        # group (same key) and re-seeds its kept state from the
+        # remembered picks.
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (64, 48)),
+                        ('c.png', (64, 48))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        a, b, c = model.images
+        # I0 (a.png) links to both of the others, so it seeds and is the
+        # representative. Keep b.png and c.png (un-keeping the
+        # representative), so a.png is the only non-kept image.
+        _synth_near_scan(dialog, 10, links={(0, 1): 2, (0, 2): 3})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        group_key = dialog._groups[0].group_key
+        dialog._group_cards[0].set_kept({b.path, c.path})
+        assert load_similarity_kept(dialog.db_path) == {
+            b.content_hash: 1, c.content_hash: 1,
+            a.content_hash: 0}
+
+        dialog._group_cards[0]._on_group_delete()
+        assert dialog._group_cards == []
+        assert not a.path.exists()
+        # The deleted image's pick is forgotten; the kept ones' picks
+        # survive.
+        assert load_similarity_kept(dialog.db_path) == {
+            b.content_hash: 1, c.content_hash: 1}
+
+        # The toggle regroups (the reload has not landed yet: the model
+        # still lists a.png, but it is excluded).
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.group_key == group_key
+        paths = {_member_image(member).path
+                 for member in _group_members(group)}
+        assert paths == {b.path, c.path}
+        # The picks are re-seeded from the remembered ones.
+        assert dialog._kept_images == {b.path, c.path}
+        group_cards = dialog._group_cards[0]
+        assert _keep_widget(group_cards, b.path).isChecked()
+        assert _keep_widget(group_cards, c.path).isChecked()
+
+    def test_group_key_is_stable_across_the_action_and_regroup(
+            self, make_dialog, load_images, trash_stub, stubbed_dialogs):
+        dialog, model = self._two_group_dialog(make_dialog, load_images)
+        group_cards = dialog._group_cards[0]
+        deleted_key = group_cards.group.group_key
+        other_key = next(group.group_key for group in dialog._groups
+                         if group is not group_cards.group)
+
+        group_cards._on_group_delete()
+        _simulate_reload(model, model.images[0].path.parent,
+                         removed=list(dialog._pending_removed_paths))
+
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        # The surviving group re-formed under the exact key its (possibly
+        # persisted) dismissal and kept picks are keyed by — not a
+        # re-derived key of any other shape.
+        assert [group.group_key for group in dialog._groups] == [other_key]
+        assert deleted_key != other_key
+
+    def test_regroup_in_exact_mode_after_per_group_delete(
+            self, make_dialog, load_images, trash_stub, stubbed_dialogs):
+        # Duplicates mode has the same twin: the "Show ignored" toggle
+        # after a per-group delete must not resurrect the deleted group
+        # with its stale members (the model still lists the deleted file
+        # until the reload lands).
+        model = load_images(_populate_two_pairs)
+        dialog = make_dialog(model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+        assert len(dialog._groups) == 2
+        first = dialog._group_cards[0]
+        first_key = dialog._group_key_of(first.group)
+
+        first._on_group_delete()
+        assert len(dialog._group_cards) == 1
+        # The model still lists the deleted file (the reload is
+        # asynchronous).
+        assert dialog._pending_removed_paths
+
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        # The deleted group is left with 1 member (its keeper) and is
+        # dropped; the other group is untouched.
+        assert len(dialog._groups) == 1
+        assert dialog._group_key_of(dialog._groups[0]) != first_key
+        for member in _group_members(dialog._groups[0]):
+            assert _member_image(member).path.exists()
+
+    def test_clear_group_data_after_per_group_delete(self, make_dialog,
+                                                     load_images, trash_stub,
+                                                     stubbed_dialogs):
+        # "Clear group data" clears the results too (a blank slate —
+        # unlike the old "Clear group ignores", which regrouped in place):
+        # once the directory reload has landed and a rescan has run, the
+        # dismissed group is back, un-ignored, and the group a per-group
+        # delete removed stays gone.
+        dialog, model = self._two_group_dialog(make_dialog, load_images)
+        first_key = dialog._groups[0].group_key
+        first_cards = dialog._group_cards[0]
+        other_cards = dialog._group_cards[1]
+        # The dismissed group's members (both stay on disk): the rescan
+        # must re-group them.
+        survivor_paths = {_member_image(member).path
+                          for member in _group_members(dialog._groups[0])}
+
+        # Dismiss the first group, then delete the second.
+        first_cards.ignore_check_box.setChecked(True)
+        assert first_key in dialog._ignored_groups
+        _kept, others = dialog._keeper_pair(other_cards)
+        deleted_paths = {image.path for image in others}
+        other_cards._on_group_delete()
+        assert len(dialog._group_cards) == 1
+
+        dialog.clear_group_data()
+
+        # A blank slate: the results and the persisted decisions are gone,
+        # and no in-memory scan state remains that could regroup.
         assert dialog._groups == []
         assert dialog._group_cards == []
         assert dialog._neighbors == []
-        assert dialog._scanned_model_paths is None
-        assert 'changed since the last scan' in dialog.status_label.text()
-        assert not dialog._actions_enabled
+        assert load_ignored_groups(dialog.db_path) == []
+        assert dialog._ignored_groups == set()
+
+        # The reload lands (the deleted file drops out of the model),
+        # then a rescan (synthesized: only the surviving pair links).
+        deleted = list(deleted_paths)
+        _simulate_reload(model, deleted[0].parent, removed=deleted)
+        index_of = {image.path: i for i, image in enumerate(model.images)}
+        i, j = sorted(index_of[path] for path in survivor_paths)
+        _synth_near_scan(dialog, 10, links={(i, j): 3})
+        dialog._apply_grouping()
+
+        # The dismissed group is back, un-ignored; the deleted group
+        # stays gone (its non-kept member is gone; it is left with 1).
+        assert [group.group_key for group in dialog._groups] == [first_key]
+        rebuilt = dialog._group_cards[0]
+        assert not rebuilt.ignored
+        assert not rebuilt.ignore_check_box.isChecked()
+        assert rebuilt.cards_scroll.isEnabled()
+        paths = {_member_image(member).path
+                 for member in _group_members(rebuilt.group)}
+        assert paths == survivor_paths
+
+    def test_regroup_with_the_seed_content_deleted(self, make_dialog,
+                                                   load_images, trash_stub,
+                                                   stubbed_dialogs):
+        # The seed's (representative's) content is fully deleted but the
+        # group still has 2 survivors: the group re-forms under the same
+        # key (the seed's hash), the first surviving member becomes the
+        # representative, and the other survivor's displayed difference
+        # is re-measured from the new representative (not the seed's
+        # neighbor list).
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (200, 100)), ('b.png', (64, 48)),
+                        ('c.png', (64, 48))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        a, b, c = model.images
+        # Every pair links — the pHash values make the link distances
+        # real Hamming distances (a~b 2, a~c 3, b~c 5) — and the seed
+        # tie falls to the area: a.png is the largest. Un-keep it and
+        # keep the other two, so the per-group delete removes it.
+        _synth_near_scan(dialog, 10,
+                         links={(0, 1): 2, (0, 2): 3, (1, 2): 5},
+                         phashes=[0, (1 << 0) | (1 << 1),
+                                  (1 << 2) | (1 << 3) | (1 << 4)])
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.seed_hash == a.content_hash
+        group_key = group.group_key
+        dialog._group_cards[0].set_kept({b.path, c.path})
+
+        dialog._group_cards[0]._on_group_delete()
+        assert dialog._group_cards == []
+        assert not a.path.exists()
+
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        # Same key: it names the seed's content, which is gone — the
+        # group is still the dismissal and the kept picks are keyed by.
+        assert group.group_key == group_key
+        assert group.seed_hash == a.content_hash
+        members = _group_members(group)
+        assert len(members) == 2
+        # The first survivor (b.png, the original member order) is the
+        # representative.
+        assert _member_image(members[0]).path == b.path
+        assert members[0]['distance'] is None
+        assert _member_image(members[1]).path == c.path
+        # c.png's difference is re-measured from the new representative:
+        # the b~c distance (5), not the a~c one (3) the seed's neighbor
+        # list carried.
+        assert members[1]['distance'] == 5
+        assert members[1]['mirrored'] is False
+        # The relation labels and tooltips say so.
+        labels = {_member_image(member).path: relation
+                  for relation, _info, member in
+                  dialog._group_cards[0].card_labels}
+        assert labels[b.path].text() == '<b>Representative</b>'
+        assert labels[c.path].text() == 'pHash difference: 5 / 256'
+        assert labels[c.path].toolTip() == (
+            'This image\'s pHash differs from the group\'s '
+            'representative by 5 bits (out of 256).')
+        # The representative's tooltip no longer claims the members are
+        # within the threshold of its pHash (they are within the
+        # threshold of the original representative's).
+        assert labels[b.path].toolTip() == (
+            'This image is the group\'s representative: the original '
+            'representative has been deleted or moved, and every other '
+            'member of the group is within the threshold of its pHash.')
+
+    def test_regroup_with_the_seed_content_deleted_remeasures_the_mirror(
+            self, make_dialog, load_images, trash_stub, stubbed_dialogs):
+        # The mirror variant of the same regroup: the survivor's
+        # re-measured difference from the new representative is the
+        # mirrored one (the member's mirrored version is the better
+        # match) — and above the scanned threshold, so it is not among
+        # the cached links (the re-measure is a direct computation over
+        # the cached pHash values, not a neighbor-list lookup).
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (64, 48)),
+                        ('c.png', (64, 48))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        a, b, c = model.images
+        # Direct distances: a~b 2, a~c 11 and b~c 13 (only a~b is within
+        # the threshold of 10 — c reaches the group only through its
+        # mirrored version: a~c 9, a one-way link in a.png's list). The
+        # re-measured b~c distance is the mirrored 11.
+        h_a = 0
+        h_b = (1 << 0) | (1 << 1)
+        h_c = sum(1 << bit for bit in range(2, 13))
+        m_a = 1 << 200
+        m_b = (1 << 100) | (1 << 101)
+        m_c = sum(1 << bit for bit in range(5, 14))
+        _synth_near_scan(
+            dialog, 10, mirrored=True,
+            phashes=[h_a, h_b, h_c], mirror_phashes=[m_a, m_b, m_c],
+            neighbors=[[(1, 2, False), (2, 9, True)],
+                       [(0, 2, False)], []])
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.seed_hash == a.content_hash
+        members = _group_members(group)
+        assert [member['hash'] for member in members] == [
+            a.content_hash, b.content_hash, c.content_hash]
+        # c.png joined via the one-way mirror link.
+        assert members[2]['distance'] == 9
+        assert members[2]['mirrored'] is True
+
+        # Un-keep the representative and delete it.
+        dialog._group_cards[0].set_kept({b.path, c.path})
+        dialog._group_cards[0]._on_group_delete()
+        assert dialog._group_cards == []
+        assert not a.path.exists()
+
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.group_key == f'phash:10:{a.content_hash}'
+        members = _group_members(group)
+        assert _member_image(members[0]).path == b.path
+        assert _member_image(members[1]).path == c.path
+        # c.png's difference is re-measured from b.png: the mirrored
+        # one (11), not the a~c link (9) the seed's list carried.
+        assert members[1]['distance'] == 11
+        assert members[1]['mirrored'] is True
+        labels = {_member_image(member).path: relation
+                  for relation, _info, member in
+                  dialog._group_cards[0].card_labels}
+        assert labels[c.path].text() == 'mirrored: 11 / 256'
 
 
 # --- The destructive and other group actions ----------------------------------
@@ -1646,8 +2092,7 @@ class TestDestructiveActions:
             assert _member_image(member).path.exists()
         assert dialog.status_label.text() == (
             'Moved 1 image to the Recycle Bin. '
-            'The remaining groups are still shown '
-            '\u2014 click "Scan" to refresh.')
+            'The remaining groups are still shown.')
 
         # Deleting the last group leaves the "no groups" state.
         remaining._on_group_delete()
@@ -1855,27 +2300,109 @@ class TestDestructiveActions:
             'Similarity cache cleared. Click "Scan" to rescan; the '
             'current results are kept until then.')
 
-    def test_clear_ignores(self, make_dialog, load_images, stubbed_dialogs):
+        # The in-memory scan state is dropped with the cache: the next
+        # "Scan" must be a full rescan (re-decode, re-hash), not the fast
+        # in-memory regroup over the stale neighbor lists — the regroup
+        # would never touch the cache again, and the promise of the
+        # confirmation ("the next scan will have to re-decode and
+        # re-hash them all") would not hold.
+        assert dialog._neighbors == []
+        assert not dialog._fast_regroup_available(model.images)
+
+        dialog.start_scan()
+
+        assert dialog._scanner is not None
+        _wait_for_scanner(dialog)
+        # The rescan re-built the cache from the decoded images (the
+        # random pixels are far apart in pHash space, so no group forms
+        # and the stale results are replaced).
+        assert set(load_phashes(dialog.db_path)) == {
+            image.content_hash for image in model.images}
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+
+    def test_clear_group_data(self, make_dialog, load_images, stubbed_dialogs):
         dialog, model, group, group_cards = _near_pair_dialog(
             make_dialog, load_images)
+        # Seed the pHash cache the way a real scan would have: the action
+        # keeps it (the next scan re-decodes nothing).
+        for image in model.images:
+            buffer_phash_row(dialog.db_path, image.content_hash,
+                             'ab' * 32, PHASH_VERSION)
+        flush_phash_cache(dialog.db_path)
+        # Both kinds of remembered per-group state: a non-default keep
+        # pick and an ignored group.
+        _keep_widget(group_cards, model.images[0].path).setChecked(True)
+        assert load_similarity_kept(dialog.db_path) == {
+            model.images[0].content_hash: 1}
         group_cards.ignore_check_box.setChecked(True)
         key = f'phash:10:{group.seed_hash}'
         assert load_ignored_groups(dialog.db_path) == [
             (key, group.seed_hash, MODE_NEAR_DUPPLICATES, '10')]
 
-        dialog.clear_ignores()
+        dialog.clear_group_data()
 
-        # The dismissal is gone from the database and the group is
-        # un-ignored in the current results (the boxes are rebuilt).
+        # A blank slate: the remembered decisions (database and mirror)
+        # and the current results are gone, and the actions are disabled
+        # with them.
+        assert load_similarity_kept(dialog.db_path) == {}
+        assert dialog._kept_picks == {}
         assert load_ignored_groups(dialog.db_path) == []
-        assert len(dialog._group_cards) == 1
-        rebuilt = dialog._group_cards[0]
-        assert not rebuilt.ignored
-        assert not rebuilt.ignore_check_box.isChecked()
-        assert rebuilt.cards_scroll.isEnabled()
+        assert dialog._ignored_groups == set()
+        assert dialog._kept_images == set()
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+        assert dialog._neighbors == []
+        assert not dialog.delete_button.isEnabled()
+        assert not dialog.move_button.isEnabled()
+        # The pHash cache is kept.
+        assert set(load_phashes(dialog.db_path)) == {
+            image.content_hash for image in model.images}
         assert dialog.status_label.text() == (
-            'Group ignores cleared. They are shown again in the current '
-            'results; the cached perceptual hashes are kept.')
+            'Group data cleared. Click "Scan" to start fresh; the '
+            'cached perceptual hashes are kept.')
+        # Nothing can resurrect the groups: a "Show ignored" toggle (a
+        # regroup) early-returns on the empty scan state.
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+
+    def test_clear_group_data_forgets_the_kept_picks(self, make_dialog,
+                                                     load_images,
+                                                     stubbed_dialogs):
+        # The reported bug: "Clear group ignores" cleared the group
+        # dismissals but not the remembered keep picks — the
+        # `similarity_kept_images` rows (and the dialog's in-memory
+        # mirror) survived, and a rescan re-seeded the rebuilt cards
+        # with them. "Clear group data" clears them too, so the rescan
+        # seeds from the default (the representative only).
+        dialog, model, group, group_cards = _near_pair_dialog(
+            make_dialog, load_images)
+        # A non-default pick: keep both images (the deviation from the
+        # representative default is persisted).
+        _keep_widget(group_cards, model.images[0].path).setChecked(True)
+        assert load_similarity_kept(dialog.db_path) == {
+            model.images[0].content_hash: 1}
+        group_cards.ignore_check_box.setChecked(True)
+
+        dialog.clear_group_data()
+
+        assert load_similarity_kept(dialog.db_path) == {}
+        assert dialog._kept_picks == {}
+        assert load_ignored_groups(dialog.db_path) == []
+
+        # Rescan (synthesized, as the neighboring tests do): the rebuilt
+        # cards seed from the default, not the remembered pick.
+        _synth_near_scan(dialog, 10, links={(0, 1): 2})
+        dialog._apply_grouping()
+
+        assert len(dialog._groups) == 1
+        rebuilt = dialog._group_cards[0]
+        assert _keep_widget(rebuilt, model.images[1].path).isChecked()
+        assert not _keep_widget(rebuilt, model.images[0].path).isChecked()
+        # And no pick row was re-persisted.
+        assert load_similarity_kept(dialog.db_path) == {}
 
 
 # --- End-to-end Near Duplicates scan (slow) -----------------------------------

@@ -808,7 +808,7 @@ pick the keepers first:
   un-kept, and otherwise the group's representative is kept). When you
   delete or move images, their remembered picks are forgotten, so a
   stale decision cannot resurface for a byte-identical file you load
-  later.
+  later (`Clear group data` forgets them all at once).
   In **`Duplicates`** mode your kept choices live in the dialog only
   — a new scan or a mode switch resets them — but they survive the
   rest of the dialog's regrouping (toggling `Show ignored`, re-applying
@@ -871,7 +871,10 @@ groups stay until you click `Scan`.
   the list, rendered in black and white so they clearly read as "not
   to be acted on"; with it off, an ignored group is hidden from the
   list right away.
-- **`Clear group ignores`** — forget every ignored group (both modes).
+- **`Clear group data`** — forget every ignored group and every
+  remembered keep selection (both modes), and clear the current results:
+  the next scan starts from a blank slate. The cached perceptual hashes
+  are kept, so the next scan re-decodes nothing.
 
 ### Looking at a group
 

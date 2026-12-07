@@ -35,10 +35,12 @@ option are inert until a "Scan" press: the scan re-groups the cached
 neighbor lists in memory when the scanned image set and the mirror option
 are unchanged and the threshold is at or below the scanned one, and
 re-runs the distance pass on the cached hashes otherwise (either way no
-file is re-read as long as the hashes are cached). Ignored groups are
-persisted in the same database (the `ignored_similarity_groups` table) and
-can be forgotten with "Clear group ignores"; "Clear similarity cache"
-drops the cached pHashes.
+file is re-read as long as the hashes are cached). Ignored groups and the
+remembered keep picks are persisted in the same database (the
+`ignored_similarity_groups` and `similarity_kept_images` tables);
+"Clear group data" forgets both and clears the current results (the next
+scan starts from a blank slate), while "Clear similarity cache" drops the
+cached pHashes.
 
 This module is imported lazily by the main window when the dialog is
 opened: the Near Duplicates mode pulls in `numpy` (via `models.similarity`)
@@ -65,13 +67,14 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
 from models.image_list_model import ImageListModel, Scope
 from models.image_storage import (
     buffer_phash_row, clear_group_ignores, clear_similarity_cache,
-    flush_phash_cache, load_ignored_groups, load_phashes,
-    load_similarity_kept, remove_ignored_group, remove_similarity_kept,
-    store_ignored_group, update_similarity_kept)
+    clear_similarity_kept, flush_phash_cache, load_ignored_groups,
+    load_phashes, load_similarity_kept, remove_ignored_group,
+    remove_similarity_kept, store_ignored_group, update_similarity_kept)
 from models.similarity import (PHASH_BITS, PHASH_VERSION, ScanCancelled,
                                TooManyMatches, compute_neighbors,
                                compute_phash, compute_phash_mirrored,
-                               phash_from_hex, phash_to_hex, seed_group)
+                               hamming_distance, phash_from_hex,
+                               phash_to_hex, seed_group)
 from utils.image import Image
 from utils.settings import DEFAULT_SETTINGS, get_settings
 from utils.settings_widgets import (FocusedScrollSettingsComboBox,
@@ -500,9 +503,13 @@ class _PhashScanTask(QObject, QRunnable):
     scan superseded it.
 
     The task is handed the full model list and the in-scope model rows
-    (computed on the GUI thread before the scan starts): every row it
-    reports indexes the full list, which is how the dialog's grouping code
-    resolves them.
+    (computed on the GUI thread before the scan starts, because the scope
+    check reads the proxy model and the selection, which the worker thread
+    must not touch): the rows select which images are compared, and the
+    task captures the seed-ordering meta (`seed_meta`) from its own copy of
+    the list — the dialog's regroup never dereferences the model list from
+    the results (it re-materializes the groups' members from the current
+    model instead; see `FindDuplicatesDialog._apply_grouping`).
 
     The `finished` signal carries one dict with the in-memory scan state the
     dialog keeps for threshold changes and ignore actions (re-grouping
@@ -515,7 +522,10 @@ class _PhashScanTask(QObject, QRunnable):
     - `hashes`: the 256-bit pHash (int) of each compact position;
     - `mirrors`: the mirrored pHash of each compact position, or None;
     - `hashes_keys`: the content hash of each compact position;
-    - `hash_rows`: content hash -> list of in-scope model rows;
+    - `seed_meta`: per compact position, the (area, size, path) of the
+      first in-scope copy as of this scan — the regroup's seed ordering,
+      captured here so it is identical to this scan's regardless of what
+      the model list is later;
     - `stats`: image path -> (size, mtime_ns);
     - `skipped`: the number of in-scope images that could not be compared
       (no content hash, or an unreadable/unhashable file);
@@ -542,8 +552,9 @@ class _PhashScanTask(QObject, QRunnable):
                  db_path, parent: QObject = None):
         QObject.__init__(self, parent)
         QRunnable.__init__(self)
-        # The full model list: `scope_rows` and every row in the result's
-        # `hash_rows` index into it.
+        # The full model list: `scope_rows` index into it, and the result's
+        # `seed_meta` captures its (area, size, path) per distinct content
+        # hash, so the dialog's regroup never has to dereference it again.
         self.images = images
         self.generation = generation
         self.registry = registry
@@ -651,6 +662,22 @@ class _PhashScanTask(QObject, QRunnable):
             self._emit_finished(self._empty_result(skipped))
             return
 
+        # The seed-ordering meta per compact position: the area, size and
+        # path of the first in-scope copy, as of this scan. The regroup's
+        # seed ordering must be identical to this scan's (the grouping —
+        # and therefore the groups' persisted keys — must not depend on
+        # the model list, which a destructive action's reload can change
+        # behind the dialog), so it is captured here from the scan's own
+        # list copy instead of dereferencing model rows at regroup time.
+        seed_meta = []
+        for k in present:
+            first_row = by_hash[keys[k]][0]
+            image = images[first_row]
+            width, height = (image.dimensions or (0, 0))
+            size, _mtime_ns = stats.get(image.path, (0, 0))
+            seed_meta.append(((width or 0) * (height or 0), size or 0,
+                              str(image.path)))
+
         # Compact, index-aligned arrays for the distance pass.
         compact_hashes = [phash_from_hex(phashes[k]) for k in present]
         compact_mirrors = None
@@ -684,7 +711,7 @@ class _PhashScanTask(QObject, QRunnable):
             'hashes': compact_hashes,
             'mirrors': compact_mirrors,
             'hashes_keys': [keys[k] for k in present],
-            'hash_rows': {keys[k]: by_hash[keys[k]] for k in present},
+            'seed_meta': seed_meta,
             'stats': stats,
             'skipped': skipped,
             'scanned_threshold': self.threshold,
@@ -693,7 +720,7 @@ class _PhashScanTask(QObject, QRunnable):
     @staticmethod
     def _empty_result(skipped: int) -> dict:
         return {'neighbors': [], 'hashes': [], 'mirrors': None,
-                'hashes_keys': [], 'hash_rows': {}, 'stats': {},
+                'hashes_keys': [], 'seed_meta': [], 'stats': {},
                 'skipped': skipped, 'scanned_threshold': 0}
 
     def _compute_missing(self, keys: list, phashes: list, mirrors: list,
@@ -781,14 +808,22 @@ class _SimilarGroup:
 
     `members` are dicts:
 
-    - `image`: the `Image` at `row`;
-    - `row`: the model row;
-    - `hash`: the content hash (all copies of it share one member entry per
-      row);
+    - `image`: the `Image` of one current copy of the member's content
+      (a regroup re-materializes the copies from the model — a deleted or
+      moved copy simply drops out, and a content that is gone entirely
+      drops out with it);
+    - `hash`: the content hash (each copy of it gets one member entry);
     - `distance`: the pHash difference from the representative, in bits
-      (0..256), None for the representative itself;
+      (0..256), None for the representative itself (the first surviving
+      member — the seed, unless the seed's content is gone entirely, in
+      which case the differences are re-measured from the new
+      representative — see `_make_group`);
     - `mirrored`: whether the mirrored version of the image matched the
       representative better than the direct image did (the mirror option).
+
+    The group key names the seed's content hash and the threshold the
+    grouping was computed at, so it is stable across a regroup even when
+    the representative (and the members) have changed.
     """
 
     def __init__(self, dialog, seed_hash: str, group_key: str,
@@ -846,11 +881,6 @@ class FindDuplicatesDialog(QDialog):
         self._applied_threshold = 0
         self._scanned_mirrored = False
         self._scanned_paths: frozenset = frozenset()
-        # The paths of the FULL model list as of the last scan (the
-        # neighbor lists' rows index that list). None until a scan runs:
-        # regrouping over a model that changed since the scan (a
-        # destructive action's reload removed rows) must be refused.
-        self._scanned_model_paths: frozenset | None = None
         # The results of the last scan: the groups as scanned (Duplicates
         # mode) and the in-memory pHash state (Near Duplicates mode), kept
         # so that a "Scan" at a lower threshold or an ignore action
@@ -860,7 +890,14 @@ class FindDuplicatesDialog(QDialog):
         self._hashes: list = []
         self._mirrors: list | None = None
         self._hashes_keys: list = []
-        self._hash_rows: dict = {}
+        # The seed-ordering meta of the last scan (one (area, size, path)
+        # per compact position, from the scan's own list copy): the
+        # regroup's seed ordering must be identical to the scan's, so the
+        # grouping — and the groups' persisted keys — does not depend on
+        # the model list, which a destructive action's reload can change
+        # behind the dialog (a regroup re-materializes the members from
+        # the current model instead; see `_make_group`).
+        self._seed_meta: list = []
         self._stats: dict = {}
         self._skipped_count = 0
         # Image path -> number of tags, for the cards.
@@ -872,6 +909,20 @@ class FindDuplicatesDialog(QDialog):
         # the cards of the groups currently shown.
         self._groups: list = []
         self._group_cards: list = []
+        # The paths of the images a per-group destructive action removed
+        # (deleted or moved), minus the paths the directory reload has
+        # already dropped: until that reload lands, the model still lists
+        # the removed files, and a regroup (the "Show ignored" toggle, a
+        # "Scan" press) must not resurrect them with stale cards.
+        # The reload is asynchronous and may land before or after the next
+        # regroup, so the set heals itself against the current in-scope
+        # paths (`_heal_pending_removed_paths`) — once a removed path is
+        # gone from the model, its entry is stale (a byte-identical file
+        # loaded later is a fresh image, and its default state must apply)
+        # and is dropped. A fresh scan, a mode switch and a global
+        # destructive action (all of them go through `_clear_results`)
+        # reset the set.
+        self._pending_removed_paths: set = set()
         # The images the user marked to keep (image paths, in memory only
         # for the dialog's lifetime): a group's kept images are exactly its
         # members whose path is in this set. The set always mirrors the
@@ -1082,13 +1133,14 @@ class FindDuplicatesDialog(QDialog):
             'Ignored groups are kept.')
         self.clear_cache_button.clicked.connect(self.clear_cache)
         actions_layout.addWidget(self.clear_cache_button, 3, 0, 1, 3)
-        self.clear_ignores_button = QPushButton('Clear group ignores')
-        self.clear_ignores_button.setToolTip(
-            'Forget every ignored group (both modes): '
-            'they are shown again on the next scan or regrouping. The '
-            'cached perceptual hashes are kept.')
-        self.clear_ignores_button.clicked.connect(self.clear_ignores)
-        actions_layout.addWidget(self.clear_ignores_button, 3, 3, 1, 2)
+        self.clear_data_button = QPushButton('Clear group data')
+        self.clear_data_button.setToolTip(
+            'Forget every ignored group and every remembered keep '
+            'selection (both modes) and clear the current results: the '
+            'next scan starts from a blank slate. The cached perceptual '
+            'hashes are kept, so the next scan re-decodes nothing.')
+        self.clear_data_button.clicked.connect(self.clear_group_data)
+        actions_layout.addWidget(self.clear_data_button, 3, 3, 1, 2)
         layout.addWidget(actions_box)
 
         # --- Mode-dependent state (wired last) -------------------------------
@@ -1182,18 +1234,22 @@ class FindDuplicatesDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _set_scan_controls_enabled(self, enabled: bool):
-        # The mode combo, the scan button and the clear-cache button are
-        # the "scan state" controls: disabled while a scan runs, re-enabled
-        # on every scan exit (finished, cancelled, failed). Changing the
-        # mode mid-scan must be refused outright: `_on_mode_changed`
-        # early-returns while a scanner runs, so the mode-dependent
-        # widgets would stay in the old mode's state and the in-flight
-        # scan's results would be discarded under the new mode
-        # (each mode's `_apply_grouping` branch reads the other mode's
-        # state).
+        # The mode combo, the scan button and the two clear buttons are
+        # the "scan state" controls: disabled while a scan runs,
+        # re-enabled on every scan exit (finished, cancelled, failed).
+        # Changing the mode mid-scan must be refused outright:
+        # `_on_mode_changed` early-returns while a scanner runs, so the
+        # mode-dependent widgets would stay in the old mode's state and
+        # the in-flight scan's results would be discarded under the new
+        # mode (each mode's `_apply_grouping` branch reads the other
+        # mode's state). A clear mid-scan must be refused too: it would
+        # wipe the blank slate the scan is about to fill, and the
+        # scan's finish handler would then restore the groups on top of
+        # it.
         self.mode_combo_box.setEnabled(enabled)
         self.scan_button.setEnabled(enabled)
         self.clear_cache_button.setEnabled(enabled)
+        self.clear_data_button.setEnabled(enabled)
 
     @Slot()
     def start_scan(self):
@@ -1275,19 +1331,15 @@ class FindDuplicatesDialog(QDialog):
         self._scanned_mirrored = self.match_mirrored_check_box.isChecked()
         self._scanned_paths = frozenset(image.path for image in images)
 
-        # The task works on the full model list: its result rows index
-        # `image_list_model.images` when the dialog builds the groups, so
-        # the in-scope rows are computed here (on the GUI thread — the
-        # scope check reads the proxy model and the selection, which the
-        # scan worker thread must not touch) and handed to it alongside
-        # the full list.
+        # The task works on the full model list: the in-scope rows are
+        # computed here (on the GUI thread — the scope check reads the
+        # proxy model and the selection, which the scan worker thread must
+        # not touch) and handed to it alongside the full list. The dialog
+        # itself never dereferences model rows from the results: a regroup
+        # re-materializes the members from the current model (see
+        # `_apply_grouping`), and the seed ordering comes from the task's
+        # scan-time meta.
         model_images = list(self.image_list_model.images)
-        # The full model's path set as of this scan: the result rows index
-        # this list, so regrouping is only valid while the model's images
-        # are exactly these (a destructive action's reload removes rows
-        # behind this dialog — see `_apply_grouping`).
-        self._scanned_model_paths = frozenset(
-            image.path for image in model_images)
         scope_rows = [i for i, image in enumerate(model_images)
                       if self.image_list_model.is_image_in_scope(
                           self.scope, i, image)]
@@ -1360,7 +1412,7 @@ class FindDuplicatesDialog(QDialog):
         self._hashes = result['hashes']
         self._mirrors = result['mirrors']
         self._hashes_keys = result['hashes_keys']
-        self._hash_rows = result['hash_rows']
+        self._seed_meta = result['seed_meta']
         self._stats = result['stats']
         self._skipped_count = result['skipped']
         self._scanned_threshold = result['scanned_threshold']
@@ -1446,6 +1498,7 @@ class FindDuplicatesDialog(QDialog):
             self._progress_dialog = None
         self.scan_button.setEnabled(True)
         self.clear_cache_button.setEnabled(True)
+        self.clear_data_button.setEnabled(True)
         super().done(result)
 
     # ------------------------------------------------------------------
@@ -1459,7 +1512,7 @@ class FindDuplicatesDialog(QDialog):
         self._hashes = []
         self._mirrors = None
         self._hashes_keys = []
-        self._hash_rows = {}
+        self._seed_meta = []
         self._stats = {}
         self._tag_counts = {}
         self._skipped_count = 0
@@ -1467,7 +1520,7 @@ class FindDuplicatesDialog(QDialog):
         self._applied_threshold = 0
         self._scanned_mirrored = False
         self._scanned_paths = frozenset()
-        self._scanned_model_paths = None
+        self._pending_removed_paths = set()
         self._thumbnails = {}
         # A fresh scan (or a mode switch, or the post-action reload) builds
         # new groups; the kept picks of the old ones no longer apply.
@@ -1477,20 +1530,18 @@ class FindDuplicatesDialog(QDialog):
         self._remove_group_cards()
 
     def _reset_near_scan_state(self):
-        # Invalidate the last scan's in-memory pHash state WITHOUT touching
-        # the shown groups: the neighbor lists, hashes and row indexes are
-        # indexed against the model list as of scan time, so once the model
-        # changed (a destructive action's reload removed rows behind this
-        # dialog) they must not be re-resolved by a regroup. The shown
-        # cards of the groups that stay are already-built widgets and are
-        # untouched; a "Scan" rebuilds everything (the fast in-memory
-        # regroup is unavailable now — it needs `_neighbors`).
+        # Drop the last scan's in-memory pHash state WITHOUT touching the
+        # shown groups: after a GLOBAL destructive action the results are
+        # cleared too, so a regroup over the stale state must not happen —
+        # a "Scan" rebuilds everything (the fast in-memory regroup is
+        # unavailable now — it needs `_neighbors`). The shown cards of any
+        # group that stays are already-built widgets and are untouched.
         # `_ignored_groups` is deliberately kept: dismissals persist.
         self._neighbors = []
         self._hashes = []
         self._mirrors = None
         self._hashes_keys = []
-        self._hash_rows = {}
+        self._seed_meta = []
         self._stats = {}
         self._tag_counts = {}
         self._skipped_count = 0
@@ -1498,7 +1549,7 @@ class FindDuplicatesDialog(QDialog):
         self._applied_threshold = 0
         self._scanned_mirrored = False
         self._scanned_paths = frozenset()
-        self._scanned_model_paths = None
+        self._pending_removed_paths = set()
 
     def _remove_group_cards(self):
         # The boxes about to be hidden may contain the focused widget
@@ -1545,53 +1596,91 @@ class FindDuplicatesDialog(QDialog):
         members share one content hash (the group is that hash's copies)."""
         return f'exact:{group[0].content_hash}'
 
+    def _heal_pending_removed_paths(self) -> set:
+        """The paths of the images a per-group action removed and the model
+        has not dropped yet (see `_pending_removed_paths`), intersected
+        with the current in-scope set: an entry whose path the reload has
+        already dropped is stale (a byte-identical file loaded later is a
+        fresh image, and its default state must apply), and is dropped
+        here. The regroup uses the result to exclude the images the model
+        still lists but that no longer exist on disk."""
+        if not self._pending_removed_paths:
+            return set()
+        in_scope = {image.path for image in self._images_in_scope()}
+        self._pending_removed_paths &= in_scope
+        return self._pending_removed_paths
+
+    def _hash_to_images(self, excluded: set) -> dict:
+        """Map each in-scope content hash to its current `Image` copies
+        (model order), excluding the given paths: a regroup's source of
+        truth for the members. The scan's own list copy only feeds its
+        neighbor lists and the seed ordering — the copies must come from
+        the model, so that a deleted or moved image drops out and a
+        reloaded one comes back (a move into a subfolder of the loaded
+        directory, for example)."""
+        by_hash = {}
+        for image in self._images_in_scope():
+            if image.content_hash is None or image.path in excluded:
+                continue
+            by_hash.setdefault(image.content_hash, []).append(image)
+        return by_hash
+
     def _apply_grouping(self):
         """(Re)compute the shown groups from the last scan's in-memory state.
 
-        Duplicates mode: the exact groups are re-filtered by "Show ignored"
-        (the scan is instant, so a new scan is never needed).
+        Duplicates mode: the exact groups are re-filtered to the members
+        still in scope (a per-group delete/move removed some of them —
+        possibly before the reload dropped them from the model), groups
+        with fewer than 2 remaining members are dropped, and the rest are
+        re-filtered by "Show ignored" (the scan is instant, so a new scan
+        is never needed).
 
         Near Duplicates mode: the neighbor lists are filtered at the last
         *applied* threshold (the slider's value at the last scan or fast
         regroup — the slider and the mirror option are inert until a "Scan"
         press, which re-groups in memory or runs a new scan) and
-        `seed_group` runs. No file is re-read and no database row is
-        touched; a "Scan" at a higher threshold re-runs the distance pass
-        on the cached hashes instead.
+        `seed_group` runs; every group's members are then materialized
+        against the current in-scope images (see `_hash_to_images` and
+        `_make_group`) — a deleted or moved copy drops out, a group left
+        with fewer than 2 images drops out, and the images a per-group
+        action removed but the reload has not dropped yet (see
+        `_pending_removed_paths`) do not reappear. No file is re-read and
+        no database row is touched; a "Scan" at a higher threshold
+        re-runs the distance pass on the cached hashes instead.
 
         The grouping — and therefore the groups' persisted keys, which
-        name the seed — never depends on user state: toggling "Show
-        ignored" only filters the ignored groups out of the shown list
-        (and hides/shows their boxes), so a dismissed group always comes
-        back under the same key its dismissal matches."""
+        name the seed — never depends on user state: the seed selection
+        runs on the scan's own neighbor lists and seed ordering (captured
+        at scan time — `_seed_meta`), and toggling "Show ignored" only
+        filters the ignored groups out of the shown list (and hides/shows
+        their boxes), so a dismissed group always comes back under the
+        same key its dismissal matches."""
         if self._scanner is not None:
             return
+        pending = self._heal_pending_removed_paths()
         if self.mode == MODE_DUPLICATES:
             if not self._scanned_groups:
                 return
+            # The scanned groups' members are `Image`s of the scan-time
+            # model list: after a per-group action (and the reload that
+            # follows it), keep only the members still in scope and not
+            # among the paths the action's own reload has not dropped yet.
+            in_scope = {image.path for image in self._images_in_scope()
+                        if image.path not in pending}
             show_ignored = self.show_ignored_check_box.isChecked()
-            self._groups = [group for group in self._scanned_groups
+            groups = []
+            for group in self._scanned_groups:
+                members = [member for member in group
+                           if member.path in in_scope]
+                if len(members) >= 2:
+                    groups.append(members)
+            self._groups = [group for group in groups
                             if show_ignored
                             or self._exact_group_key(group)
                             not in self._ignored_groups]
             self._show_groups()
             return
         if self._scan_generation == 0 or not self._neighbors:
-            return
-        # The cached rows index the model list as of scan time: if the
-        # model changed since then (a destructive action's reload removed
-        # rows behind this dialog), re-resolving them would crash or build
-        # groups from the wrong images. Refuse the regroup instead.
-        if (self._scanned_model_paths is not None
-                and frozenset(image.path
-                              for image in self.image_list_model.images)
-                != self._scanned_model_paths):
-            self._reset_near_scan_state()
-            self._clear_results()
-            self._set_actions_enabled(False)
-            self.status_label.setText(
-                'The image list changed since the last scan. '
-                'Click "Scan" to refresh.')
             return
         # The live slider value is not used here: it only takes effect on a
         # "Scan" press (see `start_scan`), and regrouping at a different
@@ -1602,13 +1691,19 @@ class FindDuplicatesDialog(QDialog):
         neighbors = self._filter_neighbors(threshold)
         order_keys = self._order_keys(neighbors)
         groups = seed_group(neighbors, order_keys)
-        # A 1-image group is not a group: `seed_group` emits one for an
+        hash_to_images = self._hash_to_images(pending)
+        # Materialize every group's members against the current in-scope
+        # images, then drop the groups left with fewer than 2 images: a
+        # 1-image group is not a group — `seed_group` emits one for an
         # image whose neighbors were all absorbed by earlier groups (the
         # grouping is deliberately non-transitive, so the image cannot be
-        # shown in any other group) — drop it.
-        self._groups = [self._make_group(seed, members, threshold)
-                        for seed, members in groups
-                        if len(members) >= 2]
+        # shown in any other group), and a group whose images a per-group
+        # action removed is the same.
+        self._groups = [group for group in
+                        (self._make_group(seed, members, threshold,
+                                          hash_to_images)
+                         for seed, members in groups)
+                        if len(group.members) >= 2]
         if not show_ignored:
             # Ignored groups are not shown.
             self._groups = [group for group in self._groups
@@ -1628,26 +1723,44 @@ class FindDuplicatesDialog(QDialog):
         """The seed ordering of `seed_group`: (degree, area, size, path),
         larger first. The degree counts the links in both directions: the
         pair distance is not symmetric under mirror matching, and the
-        image a flipped copy links to is the natural group
-        representative."""
+        image a flipped copy links to is the natural group representative.
+        The area, size and path come from `_seed_meta` (captured by the
+        scan from its own list copy, per compact position): the seed
+        selection — and therefore the groups' persisted keys — must be
+        identical to the original scan's and must not depend on the model
+        list, which a destructive action's reload can change behind the
+        dialog."""
         in_degree = [0] * len(neighbors)
         for links in neighbors:
             for (j, _distance, _mirrored) in links:
                 in_degree[j] += 1
-        images = self.image_list_model.images
         keys = []
-        for p, content_hash in enumerate(self._hashes_keys):
-            image = images[self._hash_rows[content_hash][0]]
-            width, height = (image.dimensions or (0, 0))
-            size, _mtime_ns = self._stats.get(image.path, (0, 0))
-            keys.append((len(neighbors[p]) + in_degree[p],
-                         (width or 0) * (height or 0),
-                         size or 0, str(image.path)))
+        for p, (area, size, path) in enumerate(self._seed_meta):
+            keys.append((len(neighbors[p]) + in_degree[p], area, size,
+                         path))
         return keys
 
-    def _make_group(self, seed: int, members: list,
-                    threshold: int) -> _SimilarGroup:
-        images = self.image_list_model.images
+    def _pair_distance(self, i: int, j: int) -> tuple:
+        """The pair distance from compact position i to j, computed
+        directly from the cached pHash values with the same rule the
+        scan's distance pass uses: the direct Hamming distance, or the
+        mirrored one (i's hash against j's mirrored hash) when that is
+        the smaller. Unlike the cached neighbor lists, which hold only
+        the links within the scanned threshold, this works for any pair
+        — a regroup that replaces the group's representative (the seed's
+        content was deleted or moved) needs the members' distances from
+        the new representative, which need not be among the scanned
+        links."""
+        distance = hamming_distance(self._hashes[i], self._hashes[j])
+        mirrors = self._mirrors
+        if mirrors is not None:
+            mirrored = hamming_distance(self._hashes[i], mirrors[j])
+            if mirrored < distance:
+                return mirrored, True
+        return distance, False
+
+    def _make_group(self, seed: int, members: list, threshold: int,
+                    hash_to_images: dict) -> _SimilarGroup:
         seed_hash = self._hashes_keys[seed]
         group_key = f'phash:{threshold}:{seed_hash}'
         ignored = group_key in self._ignored_groups
@@ -1655,10 +1768,34 @@ class FindDuplicatesDialog(QDialog):
         # for the cards' labels.
         info = {j: (distance, mirrored)
                 for (j, distance, mirrored) in self._neighbors[seed]}
-        group_members = []
+        # The surviving members in order, and the representative (the
+        # first survivor — the seed, unless its content is gone
+        # entirely).
+        surviving = []
+        representative_pos = None
         for pos in members:
             content_hash = self._hashes_keys[pos]
-            if pos != seed:
+            copies = hash_to_images.get(content_hash)
+            if not copies:
+                # Every current copy of this content is gone (deleted,
+                # moved or out of scope): it drops out of the group.
+                continue
+            if representative_pos is None:
+                representative_pos = pos
+            surviving.append((pos, content_hash, copies))
+        if representative_pos is None:
+            # Every member's content is gone: the group is empty (the
+            # caller keeps only the groups with at least 2 members).
+            return _SimilarGroup(self, seed_hash, group_key, ignored, [])
+        group_members = []
+        representative_hash = None
+        for pos, content_hash, copies in surviving:
+            if pos == representative_pos:
+                distance, mirrored = None, False
+            elif representative_pos == seed:
+                # The representative is the seed itself (its content
+                # survives, so it is the first survivor), and its own
+                # neighbor list already carries the distances from it.
                 distance, mirrored = info.get(pos, (None, False))
                 if distance is None:
                     # A one-way link to the seed (the pair distance is not
@@ -1668,19 +1805,30 @@ class FindDuplicatesDialog(QDialog):
                         ((d, m) for (j, d, m) in self._neighbors[pos]
                          if j == seed), (None, False))
             else:
-                distance, mirrored = None, False
-            for row_position, row in enumerate(self._hash_rows[content_hash]):
-                if pos == seed and row_position > 0:
+                # The seed's content is gone entirely: the distances in
+                # the seed's neighbor list are from a deleted image, so
+                # re-measure them from the new representative's own
+                # pHash (see `_pair_distance`).
+                distance, mirrored = self._pair_distance(
+                    representative_pos, pos)
+            for copy in copies:
+                if representative_hash is None:
+                    # The first surviving member is the representative
+                    # (the seed, unless the seed's content is gone
+                    # entirely, in which case the first survivor takes its
+                    # place).
+                    member_distance, member_mirrored = None, False
+                    representative_hash = content_hash
+                elif content_hash == representative_hash:
                     # Another copy of the representative's exact content:
                     # byte-identical, so its pHash difference really is 0
                     # (it is not itself "the representative" — that is the
                     # first copy, the one the group is named after).
-                    member_distance = 0
+                    member_distance, member_mirrored = 0, False
                 else:
-                    member_distance = distance
+                    member_distance, member_mirrored = distance, mirrored
                 group_members.append({
-                    'image': images[row],
-                    'row': row,
+                    'image': copy,
                     'hash': content_hash,
                     'distance': member_distance,
                     'mirrored': mirrored,
@@ -1869,9 +2017,9 @@ class FindDuplicatesDialog(QDialog):
     def _restore_keeper_selections(self):
         """Re-apply the kept images (see `_record_group_kept`) to the
         currently built cards. A pick follows its kept image, not the
-        group: a regroup (a threshold change, a "Show ignored" toggle,
-        "Clear group ignores") can re-seed a group under a new key or move
-        its kept images, and the picks must survive that. The cards are
+        group: a regroup (a "Scan" press, a "Show ignored" toggle) can
+        re-seed a group under a new key or move its kept images, and the
+        picks must survive that. The cards are
         already built with the recorded state in `_populate` (which seeds
         a group's default when it has none recorded), so this only does
         real work for a kept image hidden behind a group's "+N more"
@@ -2110,17 +2258,31 @@ class FindDuplicatesDialog(QDialog):
                 f'{_format_modified(mtime_ns)}\n'
                 f'{tags_text}')
 
-    def _card_relation_text(self, member: dict) -> tuple:
+    def _card_relation_text(self, member: dict,
+                            group: _SimilarGroup) -> tuple:
         """The (label, tooltip) of a card's relation line: the real metric,
         the pHash difference from the group's representative (Near
         Duplicates mode; in Duplicates mode the cards show the "Kept" /
         "Identical file" labels instead, computed by `describe_relation`).
-        """
+
+        When the seed's content is gone entirely, the representative's
+        tooltip says the differences are from the original
+        representative (the members' distances were re-measured from the
+        new representative — see `_make_group`)."""
         if member['distance'] is None:
-            return ('Representative',
-                    'This image is the group\'s representative: every other '
-                    'member of the group is within the threshold of its '
-                    'pHash.')
+            if member['hash'] == group.seed_hash:
+                tip = ('This image is the group\'s representative: every '
+                       'other member of the group is within the threshold '
+                       'of its pHash.')
+            else:
+                # The seed's content is gone entirely: this image took
+                # its place, and the group was built around the original
+                # representative (the seed).
+                tip = ('This image is the group\'s representative: the '
+                       'original representative has been deleted or '
+                       'moved, and every other member of the group is '
+                       'within the threshold of its pHash.')
+            return 'Representative', tip
         distance = member['distance']
         if member['mirrored']:
             text = f'mirrored: {distance} / {PHASH_BITS}'
@@ -2304,8 +2466,10 @@ class FindDuplicatesDialog(QDialog):
             # (each image's pHash difference from the group's
             # representative) instead of the "Kept" / "Identical file"
             # labels, which only make sense for exact duplicates.
-            relations = {m['image'].path: self._card_relation_text(m)[0]
-                         for m in group_cards.group.members}
+            group = group_cards.group
+            relations = {m['image'].path:
+                         self._card_relation_text(m, group)[0]
+                         for m in group.members}
         dialog = _PreviewDialog(self, keep_widgets, index,
                                 self._thumbnails, self._stats, relations)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -2547,6 +2711,10 @@ class FindDuplicatesDialog(QDialog):
         # The deleted images' remembered picks are stale: forget them so a
         # byte-identical file loaded later starts from its default state.
         self._forget_kept_picks(member.content_hash for member in targets)
+        # Until the directory reload (started by the finish method) drops
+        # these paths from the model, a regroup must not resurrect them
+        # (see `_pending_removed_paths`).
+        self._pending_removed_paths.update(deleted)
         summary = (f'Moved {len(deleted)} {pluralize("image", len(deleted))} '
                    f'to the Recycle Bin.')
         if group_cards is None:
@@ -2610,6 +2778,10 @@ class FindDuplicatesDialog(QDialog):
         # The moved images' remembered picks are stale: forget them so a
         # byte-identical file loaded later starts from its default state.
         self._forget_kept_picks(member.content_hash for member in targets)
+        # Until the directory reload (started by the finish method) drops
+        # these paths from the model, a regroup must not resurrect them
+        # (see `_pending_removed_paths`).
+        self._pending_removed_paths.update(moved)
         summary = (f'Moved {len(moved)} {pluralize("image", len(moved))} '
                    f'to {destination}.')
         if group_cards is None:
@@ -2654,30 +2826,43 @@ class FindDuplicatesDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
         clear_similarity_cache(self.db_path)
-        # The in-memory scan state (the current groups) is still valid; the
-        # next scan rebuilds the cache.
+        # The in-memory scan state is dropped with the cache: the next
+        # "Scan" must be a full rescan (the confirmation promises "the
+        # next scan will have to re-decode and re-hash them all"), not
+        # the fast in-memory regroup over the stale neighbor lists, which
+        # would never touch the cache again. The shown cards are
+        # already-built widgets and are kept.
+        self._reset_near_scan_state()
         self.status_label.setText(
             'Similarity cache cleared. Click "Scan" to rescan; the current '
             'results are kept until then.')
 
     @Slot()
-    def clear_ignores(self):
+    def clear_group_data(self):
         reply = get_confirmation_dialog_reply(
-            'Clear Group Ignores',
-            'Forget every ignored group (both modes)? '
-            'They will be shown again in the current results and on the '
-            'next scan or regrouping.\n\n'
-            'The cached perceptual hashes are kept.')
+            'Clear Group Data',
+            'Forget every ignored group, every remembered keep selection, '
+            'and clear the current results? The next scan starts from a '
+            'blank slate.\n\n'
+            'The cached perceptual hashes are kept (the next scan '
+            're-decodes nothing), and your settings (threshold, mirror '
+            'option, keep rule) are kept.')
         if reply != QMessageBox.StandardButton.Yes:
             return
         clear_group_ignores(self.db_path)
+        clear_similarity_kept(self.db_path)
+        # The in-memory mirrors of the persisted decisions are cleared
+        # too: `_clear_results` deliberately keeps them (they must
+        # survive an ordinary rescan), but this action forgets the
+        # decisions themselves, so a rescan must seed the rebuilt cards
+        # from the defaults, not from them.
         self._ignored_groups.clear()
-        if (self.mode == MODE_DUPLICATES and self._scanned_groups
-                or self.mode == MODE_NEAR_DUPPLICATES and self._neighbors):
-            self._apply_grouping()
+        self._kept_picks.clear()
+        self._clear_results()
+        self._set_actions_enabled(False)
         self.status_label.setText(
-            'Group ignores cleared. They are shown again in the current '
-            'results; the cached perceptual hashes are kept.')
+            'Group data cleared. Click "Scan" to start fresh; the '
+            'cached perceptual hashes are kept.')
 
     def _finish_destructive_action(self, summary: str):
         # Files on disk changed. Refresh the main image list (this runs an
@@ -2689,6 +2874,7 @@ class FindDuplicatesDialog(QDialog):
         self._set_actions_enabled(False)
         self.scan_button.setEnabled(True)
         self.clear_cache_button.setEnabled(True)
+        self.clear_data_button.setEnabled(True)
         if callable(self.reload_callback):
             self.reload_callback()
         if self.mode == MODE_NEAR_DUPPLICATES:
@@ -2711,8 +2897,12 @@ class FindDuplicatesDialog(QDialog):
         global actions (asynchronously, in the background) — the
         remaining groups' cards keep showing the old model data until
         the next scan, which is fine: every later action on them rebuilds
-        its paths and its lookup from the current model, and the kept
-        picks are keyed by the images' content."""
+        its paths and its lookup from the current model, the kept picks
+        are keyed by the images' content, and a regroup (the "Show
+        ignored" toggle, a "Scan" press) re-materializes the
+        remaining groups' members from the current model — excluding the
+        images this action removed, which the model still lists until the
+        reload drops them (see `_pending_removed_paths`)."""
         # Drop the removed group's kept state from the in-memory
         # bookkeeping. `_kept_initialized` must lose the group's key, too:
         # on a rescan the same group can re-form (in Near Duplicates mode
@@ -2725,18 +2915,12 @@ class FindDuplicatesDialog(QDialog):
         self._hide_group_cards(group_cards)
         self.scan_button.setEnabled(True)
         self.clear_cache_button.setEnabled(True)
+        self.clear_data_button.setEnabled(True)
         if callable(self.reload_callback):
             self.reload_callback()
-        if self.mode == MODE_NEAR_DUPPLICATES:
-            # The reload removed rows: the cached scan state indexes the
-            # old model list and must not be re-resolved by a later
-            # regroup (the "Show ignored" toggle, "Clear group ignores")
-            # over the groups that are still shown.
-            self._reset_near_scan_state()
         if self._groups:
             self.status_label.setText(
-                f'{summary} The remaining groups are still shown '
-                f'\u2014 click "Scan" to refresh.')
+                f'{summary} The remaining groups are still shown.')
         else:
             self.status_label.setText(
                 f'{summary} No groups are left \u2014 click "Scan" to '
@@ -3065,7 +3249,8 @@ class _GroupCards:
         near = self.dialog.mode == MODE_NEAR_DUPPLICATES
         for relation_label, _info_label, member in self.card_labels:
             if near:
-                text, tip = self.dialog._card_relation_text(member)
+                text, tip = self.dialog._card_relation_text(
+                    member, self.group)
                 if member is _group_members(self.group)[0]:
                     # The representative's label is bold, whatever the
                     # kept images are.
