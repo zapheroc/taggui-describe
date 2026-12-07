@@ -71,7 +71,8 @@ from models.image_storage import (
 from models.similarity import (PHASH_BITS, PHASH_VERSION, ScanCancelled,
                                TooManyMatches, compute_neighbors,
                                compute_phash, compute_phash_mirrored,
-                               phash_from_hex, phash_to_hex, seed_group)
+                               hamming_distance, phash_from_hex,
+                               phash_to_hex, seed_group)
 from utils.image import Image
 from utils.settings import DEFAULT_SETTINGS, get_settings
 from utils.settings_widgets import (FocusedScrollSettingsComboBox,
@@ -812,7 +813,9 @@ class _SimilarGroup:
     - `hash`: the content hash (each copy of it gets one member entry);
     - `distance`: the pHash difference from the representative, in bits
       (0..256), None for the representative itself (the first surviving
-      member — the seed, unless the seed's content is gone entirely);
+      member — the seed, unless the seed's content is gone entirely, in
+      which case the differences are re-measured from the new
+      representative — see `_make_group`);
     - `mirrored`: whether the mirrored version of the image matched the
       representative better than the direct image did (the mirror option).
 
@@ -1729,6 +1732,25 @@ class FindDuplicatesDialog(QDialog):
                          path))
         return keys
 
+    def _pair_distance(self, i: int, j: int) -> tuple:
+        """The pair distance from compact position i to j, computed
+        directly from the cached pHash values with the same rule the
+        scan's distance pass uses: the direct Hamming distance, or the
+        mirrored one (i's hash against j's mirrored hash) when that is
+        the smaller. Unlike the cached neighbor lists, which hold only
+        the links within the scanned threshold, this works for any pair
+        — a regroup that replaces the group's representative (the seed's
+        content was deleted or moved) needs the members' distances from
+        the new representative, which need not be among the scanned
+        links."""
+        distance = hamming_distance(self._hashes[i], self._hashes[j])
+        mirrors = self._mirrors
+        if mirrors is not None:
+            mirrored = hamming_distance(self._hashes[i], mirrors[j])
+            if mirrored < distance:
+                return mirrored, True
+        return distance, False
+
     def _make_group(self, seed: int, members: list, threshold: int,
                     hash_to_images: dict) -> _SimilarGroup:
         seed_hash = self._hashes_keys[seed]
@@ -1738,8 +1760,11 @@ class FindDuplicatesDialog(QDialog):
         # for the cards' labels.
         info = {j: (distance, mirrored)
                 for (j, distance, mirrored) in self._neighbors[seed]}
-        group_members = []
-        representative_hash = None
+        # The surviving members in order, and the representative (the
+        # first survivor — the seed, unless its content is gone
+        # entirely).
+        surviving = []
+        representative_pos = None
         for pos in members:
             content_hash = self._hashes_keys[pos]
             copies = hash_to_images.get(content_hash)
@@ -1747,7 +1772,22 @@ class FindDuplicatesDialog(QDialog):
                 # Every current copy of this content is gone (deleted,
                 # moved or out of scope): it drops out of the group.
                 continue
-            if pos != seed:
+            if representative_pos is None:
+                representative_pos = pos
+            surviving.append((pos, content_hash, copies))
+        if representative_pos is None:
+            # Every member's content is gone: the group is empty (the
+            # caller keeps only the groups with at least 2 members).
+            return _SimilarGroup(self, seed_hash, group_key, ignored, [])
+        group_members = []
+        representative_hash = None
+        for pos, content_hash, copies in surviving:
+            if pos == representative_pos:
+                distance, mirrored = None, False
+            elif representative_pos == seed:
+                # The representative is the seed itself (its content
+                # survives, so it is the first survivor), and its own
+                # neighbor list already carries the distances from it.
                 distance, mirrored = info.get(pos, (None, False))
                 if distance is None:
                     # A one-way link to the seed (the pair distance is not
@@ -1757,7 +1797,12 @@ class FindDuplicatesDialog(QDialog):
                         ((d, m) for (j, d, m) in self._neighbors[pos]
                          if j == seed), (None, False))
             else:
-                distance, mirrored = None, False
+                # The seed's content is gone entirely: the distances in
+                # the seed's neighbor list are from a deleted image, so
+                # re-measure them from the new representative's own
+                # pHash (see `_pair_distance`).
+                distance, mirrored = self._pair_distance(
+                    representative_pos, pos)
             for copy in copies:
                 if representative_hash is None:
                     # The first surviving member is the representative
@@ -2205,17 +2250,31 @@ class FindDuplicatesDialog(QDialog):
                 f'{_format_modified(mtime_ns)}\n'
                 f'{tags_text}')
 
-    def _card_relation_text(self, member: dict) -> tuple:
+    def _card_relation_text(self, member: dict,
+                            group: _SimilarGroup) -> tuple:
         """The (label, tooltip) of a card's relation line: the real metric,
         the pHash difference from the group's representative (Near
         Duplicates mode; in Duplicates mode the cards show the "Kept" /
         "Identical file" labels instead, computed by `describe_relation`).
-        """
+
+        When the seed's content is gone entirely, the representative's
+        tooltip says the differences are from the original
+        representative (the members' distances were re-measured from the
+        new representative — see `_make_group`)."""
         if member['distance'] is None:
-            return ('Representative',
-                    'This image is the group\'s representative: every other '
-                    'member of the group is within the threshold of its '
-                    'pHash.')
+            if member['hash'] == group.seed_hash:
+                tip = ('This image is the group\'s representative: every '
+                       'other member of the group is within the threshold '
+                       'of its pHash.')
+            else:
+                # The seed's content is gone entirely: this image took
+                # its place, and the group was built around the original
+                # representative (the seed).
+                tip = ('This image is the group\'s representative: the '
+                       'original representative has been deleted or '
+                       'moved, and every other member of the group is '
+                       'within the threshold of its pHash.')
+            return 'Representative', tip
         distance = member['distance']
         if member['mirrored']:
             text = f'mirrored: {distance} / {PHASH_BITS}'
@@ -2399,8 +2458,10 @@ class FindDuplicatesDialog(QDialog):
             # (each image's pHash difference from the group's
             # representative) instead of the "Kept" / "Identical file"
             # labels, which only make sense for exact duplicates.
-            relations = {m['image'].path: self._card_relation_text(m)[0]
-                         for m in group_cards.group.members}
+            group = group_cards.group
+            relations = {m['image'].path:
+                         self._card_relation_text(m, group)[0]
+                         for m in group.members}
         dialog = _PreviewDialog(self, keep_widgets, index,
                                 self._thumbnails, self._stats, relations)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -2757,8 +2818,13 @@ class FindDuplicatesDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
         clear_similarity_cache(self.db_path)
-        # The in-memory scan state (the current groups) is still valid; the
-        # next scan rebuilds the cache.
+        # The in-memory scan state is dropped with the cache: the next
+        # "Scan" must be a full rescan (the confirmation promises "the
+        # next scan will have to re-decode and re-hash them all"), not
+        # the fast in-memory regroup over the stale neighbor lists, which
+        # would never touch the cache again. The shown cards are
+        # already-built widgets and are kept.
+        self._reset_near_scan_state()
         self.status_label.setText(
             'Similarity cache cleared. Click "Scan" to rescan; the current '
             'results are kept until then.')
@@ -3165,7 +3231,8 @@ class _GroupCards:
         near = self.dialog.mode == MODE_NEAR_DUPPLICATES
         for relation_label, _info_label, member in self.card_labels:
             if near:
-                text, tip = self.dialog._card_relation_text(member)
+                text, tip = self.dialog._card_relation_text(
+                    member, self.group)
                 if member is _group_members(self.group)[0]:
                     # The representative's label is bold, whatever the
                     # kept images are.

@@ -544,7 +544,12 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   therefore the groups' persisted keys — runs at the *applied*
   threshold (the slider's value at the last scan or fast regroup,
   `_applied_threshold`), never at the live slider value. "Clear
-  similarity cache" wipes the `phash` rows only.
+  similarity cache" wipes the `phash` rows **and drops the dialog's
+  in-memory scan state** (`_reset_near_scan_state`): the next "Scan"
+  must be a full rescan (re-decode + re-hash), not the fast in-memory
+  regroup — the regroup would serve the stale neighbor lists and never
+  rebuild the cache. The shown results (already-built cards) are kept
+  until that rescan; regroup paths early-return on the empty state.
 - **Keep rules** — `Largest resolution`, `Largest file`, `Newest file`,
   `Oldest file` (a missing mtime can never be picked by a file-date rule:
   the "newest" rule maps it to the oldest possible date, the "oldest" rule
@@ -762,7 +767,13 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   reload has added it back), a group left with fewer than 2 images drops
   out, and if the seed's content is gone entirely the first surviving
   member (the original member order) becomes the representative
-  (`distance=None`). The group keys are unchanged — they name the seed's
+  (`distance=None`), and the other members' displayed differences are
+  re-measured from it — a direct Hamming computation over the scan's
+  cached pHash values (`_pair_distance`, the same direct/min-mirror rule
+  as the scan's distance pass, so it also covers pairs beyond the
+  scanned threshold; the representative's tooltip notes that the members
+  were within the threshold of the original representative). The group
+  keys are unchanged — they name the seed's
   content hash and the applied threshold, identical to the original
   scan's — so a group's persisted dismissal and kept picks stay attached
   to it across the regroup (a re-formed group re-seeds its kept state

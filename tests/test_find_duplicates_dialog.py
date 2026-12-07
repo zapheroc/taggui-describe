@@ -949,7 +949,8 @@ def _populate_distinct(directory, specs):
 
 
 def _synth_near_scan(dialog, threshold, links=None, mirrored=False,
-                     neighbors=None, hashes=None):
+                     neighbors=None, hashes=None, phashes=None,
+                     mirror_phashes=None):
     """Record a completed Near Duplicates scan in the dialog's in-memory
     state (the `_on_near_scan_finished` bookkeeping, synthesized).
 
@@ -958,13 +959,24 @@ def _synth_near_scan(dialog, threshold, links=None, mirrored=False,
     all be distinct), and the neighbor lists are the pair links of `links`
     at or below `threshold` — or `neighbors` given explicitly, for the
     one-way links the mirror option produces (the pair distance is not
-    symmetric then). The seed meta (one (area, size, path) per hash, from
-    the content's first in-scope copy) is derived from the model, the way
-    the real scan captures it from its own list copy."""
+    symmetric then). `phashes` are the 256-bit pHash values the scan
+    cached per distinct content (aligned with `hashes`; the real scan
+    always sets them — the default all-zeros keeps the length invariant
+    only, pass real values when a test asserts on distances re-measured
+    from them, e.g. after the representative's content was deleted), and
+    `mirror_phashes` the mirrored pHash values (the mirror option). The
+    seed meta (one (area, size, path) per hash, from the content's first
+    in-scope copy) is derived from the model, the way the real scan
+    captures it from its own list copy."""
     model = dialog.image_list_model
     if hashes is None:
         hashes = [image.content_hash for image in model.images]
         assert len(set(hashes)) == len(hashes), 'needs distinct contents'
+    if phashes is None:
+        phashes = [0] * len(hashes)
+    assert len(phashes) == len(hashes)
+    if mirror_phashes is not None:
+        assert len(mirror_phashes) == len(hashes)
     if neighbors is None:
         neighbors = [[] for _ in hashes]
         for (i, j), distance in dict(links or {}).items():
@@ -984,8 +996,9 @@ def _synth_near_scan(dialog, threshold, links=None, mirrored=False,
         stat = image.path.stat()
         stats[image.path] = (stat.st_size, stat.st_mtime_ns)
     dialog._neighbors = neighbors
-    dialog._hashes = []
-    dialog._mirrors = None
+    dialog._hashes = list(phashes)
+    dialog._mirrors = (list(mirror_phashes)
+                       if mirror_phashes is not None else None)
     dialog._hashes_keys = hashes
     dialog._seed_meta = seed_meta
     dialog._stats = stats
@@ -1178,6 +1191,16 @@ class TestNearGrouping:
                   dialog._group_cards[0].card_labels}
         assert labels[model.images[0].path] == 'mirrored: 2 / 256'
         assert labels[model.images[1].path] == '<b>Representative</b>'
+        # The representative's tooltip is the normal one (its content is
+        # still the seed's — the degenerate wording appears only in a
+        # regroup after the seed's content is gone).
+        rep_label = next(relation for relation, _info, member in
+                         dialog._group_cards[0].card_labels
+                         if _member_image(member).path
+                         == model.images[1].path)
+        assert rep_label.toolTip() == (
+            'This image is the group\'s representative: every other '
+            'member of the group is within the threshold of its pHash.')
 
     def test_extra_copies_of_the_representative(self, make_dialog,
                                                 load_images):
@@ -1761,18 +1784,24 @@ class TestRegroupAfterPerGroupAction:
                                                    stubbed_dialogs):
         # The seed's (representative's) content is fully deleted but the
         # group still has 2 survivors: the group re-forms under the same
-        # key (the seed's hash), and the first surviving member becomes
-        # the representative.
+        # key (the seed's hash), the first surviving member becomes the
+        # representative, and the other survivor's displayed difference
+        # is re-measured from the new representative (not the seed's
+        # neighbor list).
         model = load_images(lambda directory: _populate_distinct(
             directory, [('a.png', (200, 100)), ('b.png', (64, 48)),
                         ('c.png', (64, 48))]))
         dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
         dialog.show()
         a, b, c = model.images
-        # I0 (a.png, the largest) links to both of the others, so it
-        # seeds and is the representative. Un-keep it and keep the other
-        # two, so the per-group delete removes it.
-        _synth_near_scan(dialog, 10, links={(0, 1): 2, (0, 2): 3})
+        # Every pair links — the pHash values make the link distances
+        # real Hamming distances (a~b 2, a~c 3, b~c 5) — and the seed
+        # tie falls to the area: a.png is the largest. Un-keep it and
+        # keep the other two, so the per-group delete removes it.
+        _synth_near_scan(dialog, 10,
+                         links={(0, 1): 2, (0, 2): 3, (1, 2): 5},
+                         phashes=[0, (1 << 0) | (1 << 1),
+                                  (1 << 2) | (1 << 3) | (1 << 4)])
         dialog._apply_grouping()
         assert len(dialog._groups) == 1
         group = dialog._groups[0]
@@ -1800,11 +1829,91 @@ class TestRegroupAfterPerGroupAction:
         assert _member_image(members[0]).path == b.path
         assert members[0]['distance'] is None
         assert _member_image(members[1]).path == c.path
-        # The relation label says so.
-        labels = {_member_image(member).path: relation.text()
+        # c.png's difference is re-measured from the new representative:
+        # the b~c distance (5), not the a~c one (3) the seed's neighbor
+        # list carried.
+        assert members[1]['distance'] == 5
+        assert members[1]['mirrored'] is False
+        # The relation labels and tooltips say so.
+        labels = {_member_image(member).path: relation
                   for relation, _info, member in
                   dialog._group_cards[0].card_labels}
-        assert labels[b.path] == '<b>Representative</b>'
+        assert labels[b.path].text() == '<b>Representative</b>'
+        assert labels[c.path].text() == 'pHash difference: 5 / 256'
+        assert labels[c.path].toolTip() == (
+            'This image\'s pHash differs from the group\'s '
+            'representative by 5 bits (out of 256).')
+        # The representative's tooltip no longer claims the members are
+        # within the threshold of its pHash (they are within the
+        # threshold of the original representative's).
+        assert labels[b.path].toolTip() == (
+            'This image is the group\'s representative: the original '
+            'representative has been deleted or moved, and every other '
+            'member of the group is within the threshold of its pHash.')
+
+    def test_regroup_with_the_seed_content_deleted_remeasures_the_mirror(
+            self, make_dialog, load_images, trash_stub, stubbed_dialogs):
+        # The mirror variant of the same regroup: the survivor's
+        # re-measured difference from the new representative is the
+        # mirrored one (the member's mirrored version is the better
+        # match) — and above the scanned threshold, so it is not among
+        # the cached links (the re-measure is a direct computation over
+        # the cached pHash values, not a neighbor-list lookup).
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (64, 48)),
+                        ('c.png', (64, 48))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        a, b, c = model.images
+        # Direct distances: a~b 2, a~c 11 and b~c 13 (only a~b is within
+        # the threshold of 10 — c reaches the group only through its
+        # mirrored version: a~c 9, a one-way link in a.png's list). The
+        # re-measured b~c distance is the mirrored 11.
+        h_a = 0
+        h_b = (1 << 0) | (1 << 1)
+        h_c = sum(1 << bit for bit in range(2, 13))
+        m_a = 1 << 200
+        m_b = (1 << 100) | (1 << 101)
+        m_c = sum(1 << bit for bit in range(5, 14))
+        _synth_near_scan(
+            dialog, 10, mirrored=True,
+            phashes=[h_a, h_b, h_c], mirror_phashes=[m_a, m_b, m_c],
+            neighbors=[[(1, 2, False), (2, 9, True)],
+                       [(0, 2, False)], []])
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.seed_hash == a.content_hash
+        members = _group_members(group)
+        assert [member['hash'] for member in members] == [
+            a.content_hash, b.content_hash, c.content_hash]
+        # c.png joined via the one-way mirror link.
+        assert members[2]['distance'] == 9
+        assert members[2]['mirrored'] is True
+
+        # Un-keep the representative and delete it.
+        dialog._group_cards[0].set_kept({b.path, c.path})
+        dialog._group_cards[0]._on_group_delete()
+        assert dialog._group_cards == []
+        assert not a.path.exists()
+
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.group_key == f'phash:10:{a.content_hash}'
+        members = _group_members(group)
+        assert _member_image(members[0]).path == b.path
+        assert _member_image(members[1]).path == c.path
+        # c.png's difference is re-measured from b.png: the mirrored
+        # one (11), not the a~c link (9) the seed's list carried.
+        assert members[1]['distance'] == 11
+        assert members[1]['mirrored'] is True
+        labels = {_member_image(member).path: relation
+                  for relation, _info, member in
+                  dialog._group_cards[0].card_labels}
+        assert labels[c.path].text() == 'mirrored: 11 / 256'
 
 
 # --- The destructive and other group actions ----------------------------------
@@ -2157,6 +2266,27 @@ class TestDestructiveActions:
         assert dialog.status_label.text() == (
             'Similarity cache cleared. Click "Scan" to rescan; the '
             'current results are kept until then.')
+
+        # The in-memory scan state is dropped with the cache: the next
+        # "Scan" must be a full rescan (re-decode, re-hash), not the fast
+        # in-memory regroup over the stale neighbor lists — the regroup
+        # would never touch the cache again, and the promise of the
+        # confirmation ("the next scan will have to re-decode and
+        # re-hash them all") would not hold.
+        assert dialog._neighbors == []
+        assert not dialog._fast_regroup_available(model.images)
+
+        dialog.start_scan()
+
+        assert dialog._scanner is not None
+        _wait_for_scanner(dialog)
+        # The rescan re-built the cache from the decoded images (the
+        # random pixels are far apart in pHash space, so no group forms
+        # and the stale results are replaced).
+        assert set(load_phashes(dialog.db_path)) == {
+            image.content_hash for image in model.images}
+        assert dialog._groups == []
+        assert dialog._group_cards == []
 
     def test_clear_ignores(self, make_dialog, load_images, stubbed_dialogs):
         dialog, model, group, group_cards = _near_pair_dialog(
