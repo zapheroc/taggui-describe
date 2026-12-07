@@ -35,10 +35,12 @@ option are inert until a "Scan" press: the scan re-groups the cached
 neighbor lists in memory when the scanned image set and the mirror option
 are unchanged and the threshold is at or below the scanned one, and
 re-runs the distance pass on the cached hashes otherwise (either way no
-file is re-read as long as the hashes are cached). Ignored groups are
-persisted in the same database (the `ignored_similarity_groups` table) and
-can be forgotten with "Clear group ignores"; "Clear similarity cache"
-drops the cached pHashes.
+file is re-read as long as the hashes are cached). Ignored groups and the
+remembered keep picks are persisted in the same database (the
+`ignored_similarity_groups` and `similarity_kept_images` tables);
+"Clear group data" forgets both and clears the current results (the next
+scan starts from a blank slate), while "Clear similarity cache" drops the
+cached pHashes.
 
 This module is imported lazily by the main window when the dialog is
 opened: the Near Duplicates mode pulls in `numpy` (via `models.similarity`)
@@ -65,9 +67,9 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
 from models.image_list_model import ImageListModel, Scope
 from models.image_storage import (
     buffer_phash_row, clear_group_ignores, clear_similarity_cache,
-    flush_phash_cache, load_ignored_groups, load_phashes,
-    load_similarity_kept, remove_ignored_group, remove_similarity_kept,
-    store_ignored_group, update_similarity_kept)
+    clear_similarity_kept, flush_phash_cache, load_ignored_groups,
+    load_phashes, load_similarity_kept, remove_ignored_group,
+    remove_similarity_kept, store_ignored_group, update_similarity_kept)
 from models.similarity import (PHASH_BITS, PHASH_VERSION, ScanCancelled,
                                TooManyMatches, compute_neighbors,
                                compute_phash, compute_phash_mirrored,
@@ -910,8 +912,8 @@ class FindDuplicatesDialog(QDialog):
         # The paths of the images a per-group destructive action removed
         # (deleted or moved), minus the paths the directory reload has
         # already dropped: until that reload lands, the model still lists
-        # the removed files, and a regroup (the "Show ignored" toggle,
-        # "Clear group ignores") must not resurrect them with stale cards.
+        # the removed files, and a regroup (the "Show ignored" toggle, a
+        # "Scan" press) must not resurrect them with stale cards.
         # The reload is asynchronous and may land before or after the next
         # regroup, so the set heals itself against the current in-scope
         # paths (`_heal_pending_removed_paths`) — once a removed path is
@@ -1131,13 +1133,14 @@ class FindDuplicatesDialog(QDialog):
             'Ignored groups are kept.')
         self.clear_cache_button.clicked.connect(self.clear_cache)
         actions_layout.addWidget(self.clear_cache_button, 3, 0, 1, 3)
-        self.clear_ignores_button = QPushButton('Clear group ignores')
-        self.clear_ignores_button.setToolTip(
-            'Forget every ignored group (both modes): '
-            'they are shown again on the next scan or regrouping. The '
-            'cached perceptual hashes are kept.')
-        self.clear_ignores_button.clicked.connect(self.clear_ignores)
-        actions_layout.addWidget(self.clear_ignores_button, 3, 3, 1, 2)
+        self.clear_data_button = QPushButton('Clear group data')
+        self.clear_data_button.setToolTip(
+            'Forget every ignored group and every remembered keep '
+            'selection (both modes) and clear the current results: the '
+            'next scan starts from a blank slate. The cached perceptual '
+            'hashes are kept, so the next scan re-decodes nothing.')
+        self.clear_data_button.clicked.connect(self.clear_group_data)
+        actions_layout.addWidget(self.clear_data_button, 3, 3, 1, 2)
         layout.addWidget(actions_box)
 
         # --- Mode-dependent state (wired last) -------------------------------
@@ -1231,18 +1234,22 @@ class FindDuplicatesDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _set_scan_controls_enabled(self, enabled: bool):
-        # The mode combo, the scan button and the clear-cache button are
-        # the "scan state" controls: disabled while a scan runs, re-enabled
-        # on every scan exit (finished, cancelled, failed). Changing the
-        # mode mid-scan must be refused outright: `_on_mode_changed`
-        # early-returns while a scanner runs, so the mode-dependent
-        # widgets would stay in the old mode's state and the in-flight
-        # scan's results would be discarded under the new mode
-        # (each mode's `_apply_grouping` branch reads the other mode's
-        # state).
+        # The mode combo, the scan button and the two clear buttons are
+        # the "scan state" controls: disabled while a scan runs,
+        # re-enabled on every scan exit (finished, cancelled, failed).
+        # Changing the mode mid-scan must be refused outright:
+        # `_on_mode_changed` early-returns while a scanner runs, so the
+        # mode-dependent widgets would stay in the old mode's state and
+        # the in-flight scan's results would be discarded under the new
+        # mode (each mode's `_apply_grouping` branch reads the other
+        # mode's state). A clear mid-scan must be refused too: it would
+        # wipe the blank slate the scan is about to fill, and the
+        # scan's finish handler would then restore the groups on top of
+        # it.
         self.mode_combo_box.setEnabled(enabled)
         self.scan_button.setEnabled(enabled)
         self.clear_cache_button.setEnabled(enabled)
+        self.clear_data_button.setEnabled(enabled)
 
     @Slot()
     def start_scan(self):
@@ -1491,6 +1498,7 @@ class FindDuplicatesDialog(QDialog):
             self._progress_dialog = None
         self.scan_button.setEnabled(True)
         self.clear_cache_button.setEnabled(True)
+        self.clear_data_button.setEnabled(True)
         super().done(result)
 
     # ------------------------------------------------------------------
@@ -2009,9 +2017,9 @@ class FindDuplicatesDialog(QDialog):
     def _restore_keeper_selections(self):
         """Re-apply the kept images (see `_record_group_kept`) to the
         currently built cards. A pick follows its kept image, not the
-        group: a regroup (a threshold change, a "Show ignored" toggle,
-        "Clear group ignores") can re-seed a group under a new key or move
-        its kept images, and the picks must survive that. The cards are
+        group: a regroup (a "Scan" press, a "Show ignored" toggle) can
+        re-seed a group under a new key or move its kept images, and the
+        picks must survive that. The cards are
         already built with the recorded state in `_populate` (which seeds
         a group's default when it has none recorded), so this only does
         real work for a kept image hidden behind a group's "+N more"
@@ -2830,23 +2838,31 @@ class FindDuplicatesDialog(QDialog):
             'results are kept until then.')
 
     @Slot()
-    def clear_ignores(self):
+    def clear_group_data(self):
         reply = get_confirmation_dialog_reply(
-            'Clear Group Ignores',
-            'Forget every ignored group (both modes)? '
-            'They will be shown again in the current results and on the '
-            'next scan or regrouping.\n\n'
-            'The cached perceptual hashes are kept.')
+            'Clear Group Data',
+            'Forget every ignored group, every remembered keep selection, '
+            'and clear the current results? The next scan starts from a '
+            'blank slate.\n\n'
+            'The cached perceptual hashes are kept (the next scan '
+            're-decodes nothing), and your settings (threshold, mirror '
+            'option, keep rule) are kept.')
         if reply != QMessageBox.StandardButton.Yes:
             return
         clear_group_ignores(self.db_path)
+        clear_similarity_kept(self.db_path)
+        # The in-memory mirrors of the persisted decisions are cleared
+        # too: `_clear_results` deliberately keeps them (they must
+        # survive an ordinary rescan), but this action forgets the
+        # decisions themselves, so a rescan must seed the rebuilt cards
+        # from the defaults, not from them.
         self._ignored_groups.clear()
-        if (self.mode == MODE_DUPLICATES and self._scanned_groups
-                or self.mode == MODE_NEAR_DUPPLICATES and self._neighbors):
-            self._apply_grouping()
+        self._kept_picks.clear()
+        self._clear_results()
+        self._set_actions_enabled(False)
         self.status_label.setText(
-            'Group ignores cleared. They are shown again in the current '
-            'results; the cached perceptual hashes are kept.')
+            'Group data cleared. Click "Scan" to start fresh; the '
+            'cached perceptual hashes are kept.')
 
     def _finish_destructive_action(self, summary: str):
         # Files on disk changed. Refresh the main image list (this runs an
@@ -2858,6 +2874,7 @@ class FindDuplicatesDialog(QDialog):
         self._set_actions_enabled(False)
         self.scan_button.setEnabled(True)
         self.clear_cache_button.setEnabled(True)
+        self.clear_data_button.setEnabled(True)
         if callable(self.reload_callback):
             self.reload_callback()
         if self.mode == MODE_NEAR_DUPPLICATES:
@@ -2882,7 +2899,7 @@ class FindDuplicatesDialog(QDialog):
         the next scan, which is fine: every later action on them rebuilds
         its paths and its lookup from the current model, the kept picks
         are keyed by the images' content, and a regroup (the "Show
-        ignored" toggle, "Clear group ignores") re-materializes the
+        ignored" toggle, a "Scan" press) re-materializes the
         remaining groups' members from the current model — excluding the
         images this action removed, which the model still lists until the
         reload drops them (see `_pending_removed_paths`)."""
@@ -2898,6 +2915,7 @@ class FindDuplicatesDialog(QDialog):
         self._hide_group_cards(group_cards)
         self.scan_button.setEnabled(True)
         self.clear_cache_button.setEnabled(True)
+        self.clear_data_button.setEnabled(True)
         if callable(self.reload_callback):
             self.reload_callback()
         if self._groups:

@@ -578,6 +578,7 @@ class TestDuplicatesAutoScan:
         assert not dialog.mode_combo_box.isEnabled()
         assert not dialog.scan_button.isEnabled()
         assert not dialog.clear_cache_button.isEnabled()
+        assert not dialog.clear_data_button.isEnabled()
 
         # Finish the scan by hand (a canned payload): every control is
         # re-enabled.
@@ -586,6 +587,7 @@ class TestDuplicatesAutoScan:
         assert dialog.mode_combo_box.isEnabled()
         assert dialog.scan_button.isEnabled()
         assert dialog.clear_cache_button.isEnabled()
+        assert dialog.clear_data_button.isEnabled()
 
 
 class TestExactScanFailure:
@@ -645,6 +647,7 @@ class TestExactScanFailure:
         assert dialog.mode_combo_box.isEnabled()
         assert dialog.scan_button.isEnabled()
         assert dialog.clear_cache_button.isEnabled()
+        assert dialog.clear_data_button.isEnabled()
         assert messages == [('Find Duplicates', 'The scan failed: boom')]
 
 
@@ -1461,7 +1464,7 @@ class TestNearKeptPicks:
 # A per-group destructive action removes the acted-on group's box in place
 # and starts the directory reload (the fast-diff path) — which lands in
 # the model asynchronously, possibly after the user has already regrouped
-# (the "Show ignored" toggle, "Clear group ignores"). The regroup is a
+# (the "Show ignored" toggle, a "Scan" press). The regroup is a
 # pure re-derivation: the grouping runs on the scan's own neighbor lists
 # and seed ordering (captured at scan time), and every group's members are
 # re-materialized against the CURRENT in-scope images, excluding the
@@ -1754,30 +1757,60 @@ class TestRegroupAfterPerGroupAction:
         for member in _group_members(dialog._groups[0]):
             assert _member_image(member).path.exists()
 
-    def test_clear_ignores_after_per_group_delete(self, make_dialog,
-                                                  load_images, trash_stub,
-                                                  stubbed_dialogs):
-        # "Clear group ignores" regroups too: the dismissed group comes
-        # back, and the group a per-group delete removed stays gone.
+    def test_clear_group_data_after_per_group_delete(self, make_dialog,
+                                                     load_images, trash_stub,
+                                                     stubbed_dialogs):
+        # "Clear group data" clears the results too (a blank slate —
+        # unlike the old "Clear group ignores", which regrouped in place):
+        # once the directory reload has landed and a rescan has run, the
+        # dismissed group is back, un-ignored, and the group a per-group
+        # delete removed stays gone.
         dialog, model = self._two_group_dialog(make_dialog, load_images)
         first_key = dialog._groups[0].group_key
         first_cards = dialog._group_cards[0]
         other_cards = dialog._group_cards[1]
+        # The dismissed group's members (both stay on disk): the rescan
+        # must re-group them.
+        survivor_paths = {_member_image(member).path
+                          for member in _group_members(dialog._groups[0])}
 
         # Dismiss the first group, then delete the second.
         first_cards.ignore_check_box.setChecked(True)
         assert first_key in dialog._ignored_groups
+        _kept, others = dialog._keeper_pair(other_cards)
+        deleted_paths = {image.path for image in others}
         other_cards._on_group_delete()
         assert len(dialog._group_cards) == 1
 
-        dialog.clear_ignores()
+        dialog.clear_group_data()
 
-        # The dismissed group is shown again, the deleted one is not (its
-        # non-kept member is gone; the group is left with 1).
+        # A blank slate: the results and the persisted decisions are gone,
+        # and no in-memory scan state remains that could regroup.
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+        assert dialog._neighbors == []
+        assert load_ignored_groups(dialog.db_path) == []
+        assert dialog._ignored_groups == set()
+
+        # The reload lands (the deleted file drops out of the model),
+        # then a rescan (synthesized: only the surviving pair links).
+        deleted = list(deleted_paths)
+        _simulate_reload(model, deleted[0].parent, removed=deleted)
+        index_of = {image.path: i for i, image in enumerate(model.images)}
+        i, j = sorted(index_of[path] for path in survivor_paths)
+        _synth_near_scan(dialog, 10, links={(i, j): 3})
+        dialog._apply_grouping()
+
+        # The dismissed group is back, un-ignored; the deleted group
+        # stays gone (its non-kept member is gone; it is left with 1).
         assert [group.group_key for group in dialog._groups] == [first_key]
-        # The deleted group's box is gone and not rebuilt.
-        assert [group_cards.group.group_key
-                for group_cards in dialog._group_cards] == [first_key]
+        rebuilt = dialog._group_cards[0]
+        assert not rebuilt.ignored
+        assert not rebuilt.ignore_check_box.isChecked()
+        assert rebuilt.cards_scroll.isEnabled()
+        paths = {_member_image(member).path
+                 for member in _group_members(rebuilt.group)}
+        assert paths == survivor_paths
 
     def test_regroup_with_the_seed_content_deleted(self, make_dialog,
                                                    load_images, trash_stub,
@@ -2288,27 +2321,88 @@ class TestDestructiveActions:
         assert dialog._groups == []
         assert dialog._group_cards == []
 
-    def test_clear_ignores(self, make_dialog, load_images, stubbed_dialogs):
+    def test_clear_group_data(self, make_dialog, load_images, stubbed_dialogs):
         dialog, model, group, group_cards = _near_pair_dialog(
             make_dialog, load_images)
+        # Seed the pHash cache the way a real scan would have: the action
+        # keeps it (the next scan re-decodes nothing).
+        for image in model.images:
+            buffer_phash_row(dialog.db_path, image.content_hash,
+                             'ab' * 32, PHASH_VERSION)
+        flush_phash_cache(dialog.db_path)
+        # Both kinds of remembered per-group state: a non-default keep
+        # pick and an ignored group.
+        _keep_widget(group_cards, model.images[0].path).setChecked(True)
+        assert load_similarity_kept(dialog.db_path) == {
+            model.images[0].content_hash: 1}
         group_cards.ignore_check_box.setChecked(True)
         key = f'phash:10:{group.seed_hash}'
         assert load_ignored_groups(dialog.db_path) == [
             (key, group.seed_hash, MODE_NEAR_DUPPLICATES, '10')]
 
-        dialog.clear_ignores()
+        dialog.clear_group_data()
 
-        # The dismissal is gone from the database and the group is
-        # un-ignored in the current results (the boxes are rebuilt).
+        # A blank slate: the remembered decisions (database and mirror)
+        # and the current results are gone, and the actions are disabled
+        # with them.
+        assert load_similarity_kept(dialog.db_path) == {}
+        assert dialog._kept_picks == {}
         assert load_ignored_groups(dialog.db_path) == []
-        assert len(dialog._group_cards) == 1
-        rebuilt = dialog._group_cards[0]
-        assert not rebuilt.ignored
-        assert not rebuilt.ignore_check_box.isChecked()
-        assert rebuilt.cards_scroll.isEnabled()
+        assert dialog._ignored_groups == set()
+        assert dialog._kept_images == set()
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+        assert dialog._neighbors == []
+        assert not dialog.delete_button.isEnabled()
+        assert not dialog.move_button.isEnabled()
+        # The pHash cache is kept.
+        assert set(load_phashes(dialog.db_path)) == {
+            image.content_hash for image in model.images}
         assert dialog.status_label.text() == (
-            'Group ignores cleared. They are shown again in the current '
-            'results; the cached perceptual hashes are kept.')
+            'Group data cleared. Click "Scan" to start fresh; the '
+            'cached perceptual hashes are kept.')
+        # Nothing can resurrect the groups: a "Show ignored" toggle (a
+        # regroup) early-returns on the empty scan state.
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+
+    def test_clear_group_data_forgets_the_kept_picks(self, make_dialog,
+                                                     load_images,
+                                                     stubbed_dialogs):
+        # The reported bug: "Clear group ignores" cleared the group
+        # dismissals but not the remembered keep picks — the
+        # `similarity_kept_images` rows (and the dialog's in-memory
+        # mirror) survived, and a rescan re-seeded the rebuilt cards
+        # with them. "Clear group data" clears them too, so the rescan
+        # seeds from the default (the representative only).
+        dialog, model, group, group_cards = _near_pair_dialog(
+            make_dialog, load_images)
+        # A non-default pick: keep both images (the deviation from the
+        # representative default is persisted).
+        _keep_widget(group_cards, model.images[0].path).setChecked(True)
+        assert load_similarity_kept(dialog.db_path) == {
+            model.images[0].content_hash: 1}
+        group_cards.ignore_check_box.setChecked(True)
+
+        dialog.clear_group_data()
+
+        assert load_similarity_kept(dialog.db_path) == {}
+        assert dialog._kept_picks == {}
+        assert load_ignored_groups(dialog.db_path) == []
+
+        # Rescan (synthesized, as the neighboring tests do): the rebuilt
+        # cards seed from the default, not the remembered pick.
+        _synth_near_scan(dialog, 10, links={(0, 1): 2})
+        dialog._apply_grouping()
+
+        assert len(dialog._groups) == 1
+        rebuilt = dialog._group_cards[0]
+        assert _keep_widget(rebuilt, model.images[1].path).isChecked()
+        assert not _keep_widget(rebuilt, model.images[0].path).isChecked()
+        # And no pick row was re-persisted.
+        assert load_similarity_kept(dialog.db_path) == {}
 
 
 # --- End-to-end Near Duplicates scan (slow) -----------------------------------

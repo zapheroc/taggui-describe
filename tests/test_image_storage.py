@@ -23,6 +23,7 @@ import models.image_storage as image_storage
 from models.image_storage import (SqliteStorage, TextFileStorage,
                                   clear_database, clear_group_ignores,
                                   clear_similarity_cache,
+                                  clear_similarity_kept,
                                   compute_content_hash,
                                   export_images_to_text_files,
                                   flush_phash_cache, get_database_tag_names,
@@ -568,6 +569,23 @@ def test_similarity_kept_round_trip(tmp_path):
     assert load_similarity_kept(db_path) == {}
     assert remove_similarity_kept(db_path, []) == 0
     assert remove_similarity_kept(db_path, [None]) == 0
+
+
+def test_clear_similarity_kept(tmp_path):
+    db_path = tmp_path / 'db.sqlite3'
+    update_similarity_kept(db_path, {'a' * 32: 1, 'b' * 32: 0},
+                           removals=['c' * 32])
+    buffer_phash_row(db_path, 'a' * 32, '1' * 64, PHASH_VERSION, None)
+    flush_phash_cache(db_path)
+    store_ignored_group(db_path, 'exact:a' * 32, 'a' * 32, 'Duplicates', '')
+
+    assert clear_similarity_kept(db_path) == 2
+    assert load_similarity_kept(db_path) == {}
+    # The pHash cache and the ignored groups are kept.
+    assert len(load_phashes(db_path)) == 1
+    assert len(load_ignored_groups(db_path)) == 1
+    # An empty table clears nothing.
+    assert clear_similarity_kept(db_path) == 0
 
 
 # --- schema migrations -----------------------------------------------------------------------

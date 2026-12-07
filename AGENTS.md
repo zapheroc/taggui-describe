@@ -388,7 +388,9 @@ appended to `_MIGRATIONS`, each step in its own transaction, all DDL
   an `ignored_similarity_pairs` table (the pairwise "never group these two
   together" exclusions, removed with the per-pair ignore feature); the v5
   step drops it again (`DROP TABLE IF EXISTS` — a no-op for databases that
-  migrated to the current v4, which never had it).
+  migrated to the current v4, which never had it). "Clear group data"
+  wipes it (together with the `similarity_kept_images` keep picks),
+  keeping the `phash` cache.
 - `similarity_kept_images(hash TEXT PRIMARY KEY, kept INTEGER NOT NULL)`
   (v6) — the dialog's remembered keep picks (Near Duplicates mode only),
   keyed by the image's content hash. Three states: **no row** = default
@@ -403,7 +405,9 @@ appended to `_MIGRATIONS`, each step in its own transaction, all DDL
   into one `update_similarity_kept` connection. No foreign key to `images`,
   like the `phash` cache and ignored groups: in text-file storage mode no
   `images` record exists for the content, and orphan rows are bounded by
-  the destructive actions.
+  the destructive actions. "Clear group data" wipes the whole table at
+  once (the dialog also clears its in-memory `_kept_picks` mirror), so a
+  rescan re-seeds every group from the representative default.
 
 **Semantics to preserve:**
 - `SqliteStorage.load_image` stats the file, resolves its content hash from
@@ -550,6 +554,18 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   regroup — the regroup would serve the stale neighbor lists and never
   rebuild the cache. The shown results (already-built cards) are kept
   until that rescan; regroup paths early-return on the empty state.
+  "Clear group data" (both modes, replacing the old "Clear group
+  ignores") is the counterpart: it wipes the persisted group dismissals
+  **and** the remembered keep picks (`clear_group_ignores` +
+  `clear_similarity_kept`), clears the dialog's in-memory mirrors
+  (`_ignored_groups`, `_kept_picks` — the latter is what made keep
+  picks survive an ordinary "Clear group ignores"), and clears the
+  current results (`_clear_results` + actions disabled): a blank slate,
+  no in-place regroup — the next "Scan" re-seeds every group from the
+  defaults and, in Near Duplicates mode, from the kept `phash` cache
+  (no re-decode). The button is disabled while a scan runs (a clear
+  mid-scan would let the finish handler restore the groups on top of
+  the blank slate), like the scan and clear-cache buttons.
 - **Keep rules** — `Largest resolution`, `Largest file`, `Newest file`,
   `Oldest file` (a missing mtime can never be picked by a file-date rule:
   the "newest" rule maps it to the oldest possible date, the "oldest" rule
@@ -652,7 +668,8 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   is
   unreachable (the whole
   box, header included, is hidden), so un-ignoring it means toggling
-  "Show ignored" back on (rebuild) or "Clear group ignores". While the
+  "Show ignored" back on (rebuild) or "Clear group data" (the next
+  "Scan" then shows the group). While the
   group is shown ignored, its header (title and its controls) stays
   normal and fully usable, so it can still be un-ignored or opened as a
   selection.
@@ -743,8 +760,8 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   look again." for the last group, whose removal also disables the global
   action buttons via `_hide_group_cards`). Unlike the global actions, the
   per-group finish keeps the last scan's in-memory state, so the remaining
-  groups stay fully usable — every regroup (the "Show ignored" toggle,
-  "Clear group ignores") re-derives the grouping instead of refusing.
+  groups stay fully usable — every regroup (the "Show ignored" toggle, a
+  "Scan" press) re-derives the grouping instead of refusing.
   `_perform_delete` / `_perform_move` record the removed source paths in
   `_pending_removed_paths`: the directory reload (started by the finish
   method) drops them from the model asynchronously and may land before
