@@ -42,6 +42,31 @@ _JPEG_DRAFT_SIZE = (128, 128)
 # 200MP scans) must still be hashable.
 _MAX_PHASH_PIXELS = 400_000_000
 
+# The raised `Image.MAX_IMAGE_PIXELS` is set once for the process lifetime
+# and never restored: the pHash worker pool decodes up to 16 images at
+# once, and the old per-call read-modify-restore interleaved across those
+# threads could leave the process global at the raised value (a thread
+# that captured the limit another thread had ALREADY raised restores that
+# raised value on exit). Raising it permanently is harmless: it only
+# loosens PIL's decompression-bomb guard for the rest of the process, and
+# to exactly the value the pHash pass needs.
+_phash_limit_raised = False
+
+
+def _raise_phash_pixel_limit() -> None:
+    """Raise `Image.MAX_IMAGE_PIXELS` to at least `_MAX_PHASH_PIXELS`,
+    once (the flag makes repeated calls no-ops). The raise is monotonic
+    (a thread only ever writes the same target or skips), so concurrent
+    first calls need no lock: the global ends at the target either way."""
+    global _phash_limit_raised
+    if _phash_limit_raised:
+        return
+    _phash_limit_raised = True
+    from PIL import Image
+    if (Image.MAX_IMAGE_PIXELS is None
+            or Image.MAX_IMAGE_PIXELS < _MAX_PHASH_PIXELS):
+        Image.MAX_IMAGE_PIXELS = _MAX_PHASH_PIXELS
+
 # Row chunk of the distance pass. With `worker_count` chunks in flight at
 # once, the in-flight distance memory is ~5*chunk*N bytes (the uint16
 # result matrix plus a uint8 XOR and a uint16 LUT temporary per byte
@@ -65,6 +90,21 @@ class TooManyMatches(Exception):
     matches everything). The caller should lower the threshold."""
 
 
+def _check_pair_cap(pair_count: list, pair_count_lock: threading.Lock,
+                    max_pairs: int) -> None:
+    """
+    Increment the shared stored-link count by one and raise
+    `TooManyMatches` once it passes `max_pairs`. Called once per stored
+    neighbor link from `compute_neighbors`' distance pass, so the cap is
+    enforced per link instead of per `_DISTANCE_CHUNK` rows (a whole chunk
+    could otherwise overshoot the cap by ~0.5 GB of links before firing).
+    """
+    with pair_count_lock:
+        pair_count[0] += 1
+        if pair_count[0] > max_pairs:
+            raise TooManyMatches()
+
+
 def _load_for_phash(image_path: Path, mirrored: bool):
     """
     The image at `image_path`, prepared for pHash (EXIF orientation
@@ -76,12 +116,7 @@ def _load_for_phash(image_path: Path, mirrored: bool):
     """
     from PIL import Image, ImageOps
 
-    try:
-        previous_limit = Image.MAX_IMAGE_PIXELS
-        if not previous_limit or previous_limit < _MAX_PHASH_PIXELS:
-            Image.MAX_IMAGE_PIXELS = _MAX_PHASH_PIXELS
-    except AttributeError:
-        pass
+    _raise_phash_pixel_limit()
     try:
         with Image.open(image_path) as image:
             # The first frame of an animated image.
@@ -111,11 +146,6 @@ def _load_for_phash(image_path: Path, mirrored: bool):
             return image.copy()
     except Exception:
         return None
-    finally:
-        try:
-            Image.MAX_IMAGE_PIXELS = previous_limit
-        except (AttributeError, NameError):
-            pass
 
 
 def compute_phash(image_path: Path) -> int | None:
@@ -221,6 +251,11 @@ def compute_neighbors(hashes: list[int], threshold: int,
     so broad that nearly everything matches everything (e.g. random images
     at a high threshold), whose neighbor lists would be unbounded.
     """
+    # The self pair is excluded by a `PHASH_BITS + 1` sentinel distance
+    # (below); it would be re-included for a threshold above `PHASH_BITS`,
+    # so clamp (the distance of two 256-bit hashes cannot exceed it anyway
+    # — a higher threshold matches exactly the same pairs).
+    threshold = min(threshold, PHASH_BITS)
     from concurrent.futures import ThreadPoolExecutor
 
     all_bytes = hashes_to_bytes(hashes)
@@ -230,7 +265,7 @@ def compute_neighbors(hashes: list[int], threshold: int,
     neighbors: list = [[] for _ in range(count)]
     starts = list(range(0, count, _DISTANCE_CHUNK))
     # Shared across the pool threads: the total number of stored links,
-    # guarded by the cap below.
+    # incremented per stored link by `_check_pair_cap` (the cap).
     pair_count = [0]
     pair_count_lock = threading.Lock()
 
@@ -257,12 +292,8 @@ def compute_neighbors(hashes: list[int], threshold: int,
                 row_neighbours.append(
                     (int(j), int(row_distances[j]),
                      bool(row_mask[j]) if mask is not None else False))
-        if max_pairs is not None:
-            with pair_count_lock:
-                pair_count[0] += sum(len(n) for n in
-                                     neighbors[start:end])
-                if pair_count[0] > max_pairs:
-                    raise TooManyMatches()
+                if max_pairs is not None:
+                    _check_pair_cap(pair_count, pair_count_lock, max_pairs)
         return None
 
     if worker_count > 1:

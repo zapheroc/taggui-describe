@@ -69,7 +69,19 @@ class ThumbnailGenerationTask(QRunnable):
 
     def run(self):
         try:
-            self._emit_thumbnail(self._generate_thumbnail())
+            try:
+                image = self._generate_thumbnail()
+            except Exception:
+                # A cache failure (an uncreatable cache directory, ...) must
+                # never kill the thumbnail: fall back to a direct decode
+                # with no cache (a decode failure then simply yields no
+                # thumbnail — the null image is skipped by the
+                # `thumbnail_ready` slot).
+                try:
+                    image = self._decode()
+                except Exception:
+                    image = QImage()
+            self._emit_thumbnail(image)
         finally:
             self.registry.discard(self)
 
@@ -153,6 +165,11 @@ class ThumbnailCacheEvictionTask(QRunnable):
 
     def run(self):
         try:
-            evict_to_limit(self.max_bytes)
+            try:
+                evict_to_limit(self.max_bytes)
+            except Exception:
+                # The cache is best-effort (see `thumbnail_cache.py`): a
+                # failed eviction must never surface as an error.
+                pass
         finally:
             self.registry.discard(self)

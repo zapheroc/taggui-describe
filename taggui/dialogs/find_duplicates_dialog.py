@@ -325,6 +325,10 @@ class _DuplicateScanTask(QObject, QRunnable):
 
     # (groups: list of lists of Image, skipped: int)
     finished = Signal(list, int)
+    # An error message (the scan's failure path, mirror of
+    # `_PhashScanTask.failed`): an uncaught `run` exception must not leave
+    # the dialog stuck with a dead scanner.
+    failed = Signal(str)
 
     def __init__(self, images: list, generation: int, registry: set):
         QObject.__init__(self)
@@ -356,46 +360,65 @@ class _DuplicateScanTask(QObject, QRunnable):
     @Slot()
     def run(self):
         try:
-            skipped = 0
-            groups_by_hash: dict = {}
-            for image in self.images:
-                if self._cancelled:
-                    break
-                if image.content_hash is None:
-                    # The content hash could not be resolved (for example,
-                    # text-file mode with an unusable database); the image
-                    # cannot be compared.
-                    skipped += 1
-                    continue
-                try:
-                    stat_result = image.path.stat()
-                except OSError:
-                    # The file no longer exists on disk; the directory
-                    # reload will drop it.
-                    skipped += 1
-                    continue
-                self.stats[image.path] = (stat_result.st_size,
-                                          stat_result.st_mtime_ns)
-                groups_by_hash.setdefault(image.content_hash, []).append(image)
-            # Keep only the real duplicate groups, largest first; within a
-            # group, sort by resolution, size and modified date (descending)
-            # so the most "complete-looking" copy comes first.
-            groups = []
-            for members in groups_by_hash.values():
-                if len(members) < 2:
-                    continue
-                members.sort(key=self._member_sort_key, reverse=True)
-                groups.append(members)
-            groups.sort(key=len, reverse=True)
-            # Drop the image list so a finished task holds no large data.
-            self.images = None
+            groups, skipped = self._scan_groups()
             self._emit_finished(groups, skipped)
+        except Exception as e:
+            # An unexpected error must not leave the dialog stuck with a
+            # dead scanner (the progress dialog's cancel button only sets
+            # a flag on an already-dead task): the failure path re-enables
+            # the scan controls and reports the message — the mirror of
+            # `_PhashScanTask`'s `failed` signal.
+            self._emit_failed(str(e) or repr(e))
         finally:
             self.registry.discard(self)
+
+    def _scan_groups(self) -> tuple[list, int]:
+        skipped = 0
+        groups_by_hash: dict = {}
+        for image in self.images:
+            if self._cancelled:
+                break
+            if image.content_hash is None:
+                # The content hash could not be resolved (for example,
+                # text-file mode with an unusable database); the image
+                # cannot be compared.
+                skipped += 1
+                continue
+            try:
+                stat_result = image.path.stat()
+            except OSError:
+                # The file no longer exists on disk; the directory
+                # reload will drop it.
+                skipped += 1
+                continue
+            self.stats[image.path] = (stat_result.st_size,
+                                      stat_result.st_mtime_ns)
+            groups_by_hash.setdefault(image.content_hash, []).append(image)
+        # Keep only the real duplicate groups, largest first; within a
+        # group, sort by resolution, size and modified date (descending)
+        # so the most "complete-looking" copy comes first.
+        groups = []
+        for members in groups_by_hash.values():
+            if len(members) < 2:
+                continue
+            members.sort(key=self._member_sort_key, reverse=True)
+            groups.append(members)
+        groups.sort(key=len, reverse=True)
+        # Drop the image list so a finished task holds no large data.
+        self.images = None
+        return groups, skipped
 
     def _emit_finished(self, groups: list, skipped: int):
         try:
             self.finished.emit(groups, skipped)
+        except RuntimeError:
+            # The dialog was closed and destroyed while the scan was
+            # running; there is no one to notify.
+            pass
+
+    def _emit_failed(self, message: str):
+        try:
+            self.failed.emit(message)
         except RuntimeError:
             # The dialog was closed and destroyed while the scan was
             # running; there is no one to notify.
@@ -823,6 +846,11 @@ class FindDuplicatesDialog(QDialog):
         self._applied_threshold = 0
         self._scanned_mirrored = False
         self._scanned_paths: frozenset = frozenset()
+        # The paths of the FULL model list as of the last scan (the
+        # neighbor lists' rows index that list). None until a scan runs:
+        # regrouping over a model that changed since the scan (a
+        # destructive action's reload removed rows) must be refused.
+        self._scanned_model_paths: frozenset | None = None
         # The results of the last scan: the groups as scanned (Duplicates
         # mode) and the in-memory pHash state (Near Duplicates mode), kept
         # so that a "Scan" at a lower threshold or an ignore action
@@ -1153,6 +1181,20 @@ class FindDuplicatesDialog(QDialog):
     # Scanning
     # ------------------------------------------------------------------
 
+    def _set_scan_controls_enabled(self, enabled: bool):
+        # The mode combo, the scan button and the clear-cache button are
+        # the "scan state" controls: disabled while a scan runs, re-enabled
+        # on every scan exit (finished, cancelled, failed). Changing the
+        # mode mid-scan must be refused outright: `_on_mode_changed`
+        # early-returns while a scanner runs, so the mode-dependent
+        # widgets would stay in the old mode's state and the in-flight
+        # scan's results would be discarded under the new mode
+        # (each mode's `_apply_grouping` branch reads the other mode's
+        # state).
+        self.mode_combo_box.setEnabled(enabled)
+        self.scan_button.setEnabled(enabled)
+        self.clear_cache_button.setEnabled(enabled)
+
     @Slot()
     def start_scan(self):
         if self._scanner is not None:
@@ -1183,8 +1225,7 @@ class FindDuplicatesDialog(QDialog):
             return
         self._clear_results()
         self._set_actions_enabled(False)
-        self.scan_button.setEnabled(False)
-        self.clear_cache_button.setEnabled(False)
+        self._set_scan_controls_enabled(False)
         self._scan_generation += 1
         if self.mode == MODE_NEAR_DUPPLICATES:
             self._start_near_scan(images)
@@ -1241,6 +1282,12 @@ class FindDuplicatesDialog(QDialog):
         # scan worker thread must not touch) and handed to it alongside
         # the full list.
         model_images = list(self.image_list_model.images)
+        # The full model's path set as of this scan: the result rows index
+        # this list, so regrouping is only valid while the model's images
+        # are exactly these (a destructive action's reload removes rows
+        # behind this dialog — see `_apply_grouping`).
+        self._scanned_model_paths = frozenset(
+            image.path for image in model_images)
         scope_rows = [i for i, image in enumerate(model_images)
                       if self.image_list_model.is_image_in_scope(
                           self.scope, i, image)]
@@ -1274,6 +1321,7 @@ class FindDuplicatesDialog(QDialog):
                                      _scan_registry)
         self._scanner = scanner
         scanner.finished.connect(self._on_exact_scan_finished)
+        scanner.failed.connect(self._on_scan_failed)
         progress.canceled.connect(scanner.cancel)
         QThreadPool.globalInstance().start(scanner)
 
@@ -1302,8 +1350,7 @@ class FindDuplicatesDialog(QDialog):
         if scanner.cancelled:
             if progress is not None:
                 progress.reset()
-            self.scan_button.setEnabled(True)
-            self.clear_cache_button.setEnabled(True)
+            self._set_scan_controls_enabled(True)
             self.status_label.setText('Scan cancelled.')
             return
         # The in-memory scan state (the cards outlive the scanner, which is
@@ -1331,8 +1378,7 @@ class FindDuplicatesDialog(QDialog):
         self._apply_grouping()
         if progress is not None:
             progress.reset()
-        self.scan_button.setEnabled(True)
-        self.clear_cache_button.setEnabled(True)
+        self._set_scan_controls_enabled(True)
 
     @Slot(list, int)
     def _on_exact_scan_finished(self, groups: list, skipped: int):
@@ -1350,8 +1396,7 @@ class FindDuplicatesDialog(QDialog):
         if scanner.cancelled:
             if progress is not None:
                 progress.reset()
-            self.scan_button.setEnabled(True)
-            self.clear_cache_button.setEnabled(True)
+            self._set_scan_controls_enabled(True)
             self.status_label.setText('Scan cancelled.')
             return
         # The stats outlive the scanner (it is released from the registry
@@ -1371,8 +1416,7 @@ class FindDuplicatesDialog(QDialog):
         self._apply_grouping()
         if progress is not None:
             progress.reset()
-        self.scan_button.setEnabled(True)
-        self.clear_cache_button.setEnabled(True)
+        self._set_scan_controls_enabled(True)
 
     @Slot(str)
     def _on_scan_failed(self, message: str):
@@ -1382,8 +1426,7 @@ class FindDuplicatesDialog(QDialog):
         progress = self._progress_dialog
         self._scanner = None
         self._progress_dialog = None
-        self.scan_button.setEnabled(True)
-        self.clear_cache_button.setEnabled(True)
+        self._set_scan_controls_enabled(True)
         if progress is not None:
             progress.reset()
         if scanner.cancelled:
@@ -1424,6 +1467,7 @@ class FindDuplicatesDialog(QDialog):
         self._applied_threshold = 0
         self._scanned_mirrored = False
         self._scanned_paths = frozenset()
+        self._scanned_model_paths = None
         self._thumbnails = {}
         # A fresh scan (or a mode switch, or the post-action reload) builds
         # new groups; the kept picks of the old ones no longer apply.
@@ -1431,6 +1475,30 @@ class FindDuplicatesDialog(QDialog):
         self._kept_initialized.clear()
         self.show_more_button.hide()
         self._remove_group_cards()
+
+    def _reset_near_scan_state(self):
+        # Invalidate the last scan's in-memory pHash state WITHOUT touching
+        # the shown groups: the neighbor lists, hashes and row indexes are
+        # indexed against the model list as of scan time, so once the model
+        # changed (a destructive action's reload removed rows behind this
+        # dialog) they must not be re-resolved by a regroup. The shown
+        # cards of the groups that stay are already-built widgets and are
+        # untouched; a "Scan" rebuilds everything (the fast in-memory
+        # regroup is unavailable now — it needs `_neighbors`).
+        # `_ignored_groups` is deliberately kept: dismissals persist.
+        self._neighbors = []
+        self._hashes = []
+        self._mirrors = None
+        self._hashes_keys = []
+        self._hash_rows = {}
+        self._stats = {}
+        self._tag_counts = {}
+        self._skipped_count = 0
+        self._scanned_threshold = 0
+        self._applied_threshold = 0
+        self._scanned_mirrored = False
+        self._scanned_paths = frozenset()
+        self._scanned_model_paths = None
 
     def _remove_group_cards(self):
         # The boxes about to be hidden may contain the focused widget
@@ -1509,6 +1577,21 @@ class FindDuplicatesDialog(QDialog):
             self._show_groups()
             return
         if self._scan_generation == 0 or not self._neighbors:
+            return
+        # The cached rows index the model list as of scan time: if the
+        # model changed since then (a destructive action's reload removed
+        # rows behind this dialog), re-resolving them would crash or build
+        # groups from the wrong images. Refuse the regroup instead.
+        if (self._scanned_model_paths is not None
+                and frozenset(image.path
+                              for image in self.image_list_model.images)
+                != self._scanned_model_paths):
+            self._reset_near_scan_state()
+            self._clear_results()
+            self._set_actions_enabled(False)
+            self.status_label.setText(
+                'The image list changed since the last scan. '
+                'Click "Scan" to refresh.')
             return
         # The live slider value is not used here: it only takes effect on a
         # "Scan" press (see `start_scan`), and regrouping at a different
@@ -2609,6 +2692,10 @@ class FindDuplicatesDialog(QDialog):
         if callable(self.reload_callback):
             self.reload_callback()
         if self.mode == MODE_NEAR_DUPPLICATES:
+            # The reload removed rows: the cached scan state indexes the
+            # old model list (already cleared above — belt and braces, in
+            # case the clear moves).
+            self._reset_near_scan_state()
             word = 'similar images'
         else:
             word = 'duplicates'
@@ -2640,6 +2727,12 @@ class FindDuplicatesDialog(QDialog):
         self.clear_cache_button.setEnabled(True)
         if callable(self.reload_callback):
             self.reload_callback()
+        if self.mode == MODE_NEAR_DUPPLICATES:
+            # The reload removed rows: the cached scan state indexes the
+            # old model list and must not be re-resolved by a later
+            # regroup (the "Show ignored" toggle, "Clear group ignores")
+            # over the groups that are still shown.
+            self._reset_near_scan_state()
         if self._groups:
             self.status_label.setText(
                 f'{summary} The remaining groups are still shown '

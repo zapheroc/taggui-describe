@@ -209,8 +209,17 @@ class ExportImagesDialog(QDialog):
             return
         write_text_files = self.write_text_files_check_box.isChecked()
         move_images = self.move_images_check_box.isChecked()
-        planned, overrides = plan_export_names(
-            images, output_folder, write_text_files)
+        try:
+            planned, overrides = plan_export_names(
+                images, output_folder, write_text_files)
+        except OSError as error:
+            # `plan_export_names` lists the output folder first; a folder
+            # that cannot be listed (e.g. unreadable) would otherwise
+            # escape the slot with a traceback and no message to the user.
+            QMessageBox.critical(
+                self, 'Export Images',
+                f'Could not list the files in {output_folder}: {error}')
+            return
         # How many originals the move will remove: every planned image whose
         # destination is not its own file (an image already in the output
         # folder — even reached through a symlinked folder alias — is

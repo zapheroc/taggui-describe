@@ -115,6 +115,26 @@ def test_phash_differs_for_different_content(tmp_path):
     assert hamming_distance(compute_phash(circle), compute_phash(rect)) > 32
 
 
+def test_phash_pixel_limit_raised_once_and_not_restored(monkeypatch):
+    # Regression (n4): `Image.MAX_IMAGE_PIXELS` is a process global; the
+    # old per-call read-modify-restore in `_load_for_phash` interleaved
+    # across the pHash worker pool and could leave the global at the
+    # raised value forever. The new contract: raised once, never restored
+    # (the race itself is not deterministically reproducible — this pins
+    # the contract).
+    import PIL.Image as pil_image
+    from models import similarity
+    monkeypatch.setattr(similarity, '_phash_limit_raised', False)
+    monkeypatch.setattr(pil_image, 'MAX_IMAGE_PIXELS', None)
+    similarity._raise_phash_pixel_limit()
+    assert pil_image.MAX_IMAGE_PIXELS == similarity._MAX_PHASH_PIXELS
+    # A second call is a no-op: it must NOT re-raise or restore a global
+    # that changed in the meantime.
+    pil_image.MAX_IMAGE_PIXELS = 123
+    similarity._raise_phash_pixel_limit()
+    assert pil_image.MAX_IMAGE_PIXELS == 123
+
+
 # --- hex / byte round trips ----------------------------------------------
 
 def test_hex_round_trip():
@@ -185,6 +205,16 @@ def test_neighbors_exclude_self():
     assert neighbors[1] == [(0, 0, False)]
 
 
+def test_self_pair_excluded_above_bit_threshold():
+    # Regression (n3): the self pair is excluded by a `PHASH_BITS + 1`
+    # sentinel distance, which stops working for a threshold above
+    # `PHASH_BITS` (the threshold is clamped to it). Two identical hashes:
+    # each image is within any threshold of the other (distance 0), but
+    # never of itself.
+    neighbors = compute_neighbors([0, 0], threshold=1000, worker_count=1)
+    assert neighbors == [[(1, 0, False)], [(0, 0, False)]]
+
+
 def test_neighbors_mirror_distance_is_used_when_smaller():
     # Pair (0, 1): direct distance 10, mirrored distance 2. The link for
     # 0 -> 1 must carry the mirrored distance and flag; the reverse link
@@ -211,6 +241,37 @@ def test_neighbors_too_many_matches():
     with pytest.raises(TooManyMatches):
         compute_neighbors([0] * 10, threshold=1, worker_count=1,
                           max_pairs=50)
+
+
+def test_check_pair_cap_raises_on_the_exceeding_increment():
+    # Regression (m11): the cap is enforced per stored link, so the raise
+    # fires the moment the total first passes `max_pairs` — not per
+    # `_DISTANCE_CHUNK` rows, where a whole chunk could overshoot the cap
+    # by ~0.5 GB of links before firing.
+    import threading
+    pair_count = [0]
+    lock = threading.Lock()
+    for _ in range(3):
+        similarity._check_pair_cap(pair_count, lock, 3)  # 1..3: no raise
+    assert pair_count[0] == 3
+    with pytest.raises(TooManyMatches):
+        similarity._check_pair_cap(pair_count, lock, 3)  # the 4th: raise
+
+
+def test_neighbors_pair_cap_is_checked_per_link(monkeypatch):
+    # Smoke through the real path with a tiny chunk: 4 identical hashes at
+    # threshold 0 form 12 links in 2 chunks of 2 rows. The cap of 3 fires
+    # mid-first-chunk (the per-link call site is exercised on the real
+    # path), and with no cap the full 12-link result is still correct (the
+    # per-link guard does not disturb the normal pass).
+    monkeypatch.setattr(similarity, '_DISTANCE_CHUNK', 2)
+    with pytest.raises(TooManyMatches):
+        compute_neighbors([0] * 4, threshold=0, worker_count=1,
+                          max_pairs=3)
+    neighbors = compute_neighbors([0] * 4, threshold=0, worker_count=1)
+    assert sum(len(row) for row in neighbors) == 12
+    for i, row in enumerate(neighbors):
+        assert row == [(j, 0, False) for j in range(4) if j != i]
 
 
 def test_neighbors_threaded_matches_serial():

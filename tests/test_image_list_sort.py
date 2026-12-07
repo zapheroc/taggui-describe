@@ -23,6 +23,7 @@ from models.proxy_image_list_model import ProxyImageListModel
 from utils.enums import ImageListSortBy, SortOrder
 from utils.image import Image
 from utils.settings import get_settings, get_tag_separator
+from utils.thumbnail_generation import ThumbnailGenerationTask
 
 from tests.helpers import make_duplicate, make_image
 
@@ -431,6 +432,34 @@ class TestReorder:
         # ...and the in-flight thumbnail tasks are re-keyed.
         assert model.thumbnail_generation == old_thumbnail_generation + 1
 
+    def test_reorder_restarts_stalled_thumbnail_generation(
+            self, image_list_model, load_images, monkeypatch):
+        # Regression (M1): the reorder used to discard the in-flight
+        # thumbnail pass (the generation bump) without restarting it — a
+        # row whose thumbnail had not finished generating at sort time
+        # stayed thumbnail-less forever (and a refresh's full pass,
+        # started just before a re-sort, was invalidated without being
+        # restarted).
+        # Stall every thumbnail task: it runs, emits nothing, and never
+        # leaves the registry (the real `run`'s cleanup never runs).
+        monkeypatch.setattr(ThumbnailGenerationTask, 'run',
+                            lambda self: None)
+
+        model = load_images(_standard_directory)  # a: 3 tags, b: 2, c: 1
+        # The load's own thumbnail passes (the per-chunk start plus the
+        # full pass at load end) are all stalled: none completed, and none
+        # left the registry.
+        stalled = len(model._running_tasks)
+        assert stalled > 0
+        assert all(image.thumbnail is None for image in model.images)
+
+        _set_sort(get_settings(), ImageListSortBy.TAG_COUNT.value)
+        assert model.sort_images() is True
+        assert _names(model) == ['c.png', 'b.png', 'a.png']
+        # The reorder discarded the stalled pass AND started a fresh one
+        # for every row that still lacks a thumbnail (all of them).
+        assert len(model._running_tasks) == stalled + len(model.images)
+
     def test_sort_during_load_is_discarded(self, image_list_model,
                                            load_images):
         model = load_images(_standard_directory)
@@ -453,6 +482,37 @@ class TestLoadTimeSort:
         # sort pass reports nothing to do (the fast path — no keys, no
         # `sorted()` call, no reset).
         assert model._sort_loaded_images() is False
+
+    def test_load_with_persisted_sort_starts_one_full_thumbnail_pass(
+            self, image_list_model, load_images, monkeypatch):
+        # Regression (R2): M1 made the reorder restart the thumbnail pass,
+        # but `on_directory_loaded` then started ANOTHER full pass at the
+        # end of the load, invalidating the first — with a persisted
+        # non-default sort, every image was decoded twice on every load.
+        # Stall every thumbnail task: it runs, emits nothing, and never
+        # leaves the registry (the real `run`'s cleanup never runs), so
+        # `model._running_tasks` counts every task ever created.
+        monkeypatch.setattr(ThumbnailGenerationTask, 'run',
+                            lambda self: None)
+        _set_sort(get_settings(), ImageListSortBy.TAG_COUNT.value)
+        model = load_images(_standard_directory)
+        assert _names(model) == ['c.png', 'b.png', 'a.png']  # reordered
+        # Exactly two passes: the per-chunk one (len images, discarded by
+        # the load-end bump) and ONE full one — the reorder's (the
+        # load-end pass is gated on `reordered`).
+        assert len(model._running_tasks) == 2 * len(model.images)
+
+    def test_default_load_starts_the_load_end_thumbnail_pass(
+            self, image_list_model, load_images, monkeypatch):
+        # The load-end pass must still run when the load's sort did not
+        # reorder (the R2 gate is on `reordered`, not on the sort
+        # settings).
+        monkeypatch.setattr(ThumbnailGenerationTask, 'run',
+                            lambda self: None)
+        model = load_images(_standard_directory)
+        # Per-chunk pass (discarded by the load-end bump) + the load-end
+        # full pass.
+        assert len(model._running_tasks) == 2 * len(model.images)
 
     def test_load_applies_the_persisted_sort(self, image_list_model,
                                              load_images):

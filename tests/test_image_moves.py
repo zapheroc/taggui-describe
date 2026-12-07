@@ -19,8 +19,10 @@ images at once:
 no ML libraries are imported.
 """
 import shutil
+import types
 from pathlib import Path
 
+from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtWidgets import QMessageBox
 
 from models.image_storage import write_caption_file
@@ -248,6 +250,34 @@ class TestMoveImagesToFolder:
         assert not (destination / 'cat.png').exists()
         assert (destination / 'cat.txt').exists()  # the pre-existing caption
 
+    def test_move_batch_cross_folder_same_stem_distinct_captions(self, tmp_path):
+        # Regression (M2): cat.png (folder 1) and cat.jpg (folder 2), each
+        # with its OWN caption file. Pre-fix, the second image was planned
+        # under the first's stem (`cat.jpg` next to `cat.png`) and its
+        # caption write only failed AFTER the image had already been moved,
+        # stranding it in the destination without its tags. It must be
+        # renamed instead (the batch's written caption stems are forbidden
+        # exactly like the destination's pre-existing ones).
+        src1 = tmp_path / 'src1'
+        src2 = tmp_path / 'src2'
+        png = _image(src1, 'cat.png', ['from one'])
+        jpg = _image(src2, 'cat.jpg', ['from two'])
+        destination = self._dest(tmp_path)
+        all_paths = [png, jpg]
+        moved = move_images_to_folder(None, [png, jpg], destination, all_paths)
+        assert moved == [(png, destination / 'cat.png'),
+                         (jpg, destination / 'cat_1.jpg')]
+        assert (destination / 'cat.png').exists()
+        assert (destination / 'cat_1.jpg').exists()
+        # Each caption landed next to its own image — nothing stranded.
+        assert (destination / 'cat.txt').exists()
+        assert (destination / 'cat_1.txt').exists()
+        assert 'from one' in (destination / 'cat.txt').read_text()
+        assert 'from two' in (destination / 'cat_1.txt').read_text()
+        # Each caption was its only user, so both source files were moved.
+        assert not _caption(png).exists()
+        assert not _caption(jpg).exists()
+
     def test_move_caption_follows_renamed_image(self, tmp_path):
         src = tmp_path / 'src'
         img = _image(src, 'cat.png', ['tag'])
@@ -403,3 +433,110 @@ class TestMoveImagesToFolder:
         move_images_to_folder(None, [img], destination, [img])
         assert (destination / 'a.png').exists()
         assert other.read_text(encoding='utf-8') == 'keep\n\n'
+
+
+# --- The image list's "Move Images to Folder..." action (item 22) -------------
+
+class TestMoveSelectedImagesAction:
+    """`ImageListView.move_selected_images` (the Images pane context-menu
+    action).
+
+    Regression (item 22): the action moved each image with a per-image
+    `Path.replace` loop, which silently overwrote existing destination
+    files, broke a caption shared by two loaded images (the first image
+    `replace`d it away from the second), and failed across drives. It now
+    routes to `move_images_to_folder` (never-overwrite renaming,
+    shared-caption safety, cross-drive moves, one summary dialog) and
+    passes the *full* loaded path set (shared-caption safety needs it),
+    not just the selection.
+    """
+
+    def _make_view(self, source, qtbot):
+        from models.proxy_image_list_model import ProxyImageListModel
+        from widgets.image_list import ImageListView
+        proxy = ProxyImageListModel(source, None, ', ')
+        view = ImageListView(None, proxy, ', ', 100)
+        qtbot.addWidget(view)
+        return view, proxy
+
+    def _select(self, view, proxy, rows):
+        selection = view.selectionModel()
+        for row in rows:
+            selection.select(proxy.index(row, 0),
+                             QItemSelectionModel.SelectionFlag.Select)
+
+    def _fake_file_dialog(self, monkeypatch, destination: Path):
+        import widgets.image_list as image_list_module
+        # The module's `from ... import QFileDialog` binding (patching
+        # `QtWidgets.QFileDialog` alone would be invisible to it).
+        monkeypatch.setattr(
+            image_list_module, 'QFileDialog',
+            types.SimpleNamespace(getExistingDirectory=(
+                lambda *args, **kwargs: str(destination))))
+
+    def test_routes_through_the_shared_helper(self, image_list_model,
+                                              load_images, qtbot, tmp_path,
+                                              monkeypatch):
+        import widgets.image_list as image_list_module
+
+        directory = tmp_path / 'images'
+        load_images(lambda d: [
+            make_image(d / 'a.png'),
+            make_image(d / 'b.jpg'),
+            make_image(d / 'c.png'),
+        ], directory)
+        view, proxy = self._make_view(image_list_model, qtbot)
+        self._select(view, proxy, [0, 1])
+        destination = tmp_path / 'moved'
+        destination.mkdir()
+        self._fake_file_dialog(monkeypatch, destination)
+        real_helper = image_list_module.move_images_to_folder
+        recorded = []
+
+        def spy(parent, image_paths, dest, all_image_paths):
+            recorded.append((parent, list(image_paths), dest,
+                             list(all_image_paths)))
+            return real_helper(parent, image_paths, dest, all_image_paths)
+
+        monkeypatch.setattr(image_list_module, 'move_images_to_folder', spy)
+        reloaded = []
+        view.directory_reload_requested.connect(lambda: reloaded.append(1))
+
+        view.move_selected_images()
+
+        assert reloaded == [1]
+        (parent, image_paths, dest, all_paths), = recorded
+        assert parent is view
+        assert image_paths == [directory / 'a.png', directory / 'b.jpg']
+        assert dest == destination
+        # The helper must see ALL loaded paths (shared-caption safety),
+        # not just the selection.
+        assert sorted(all_paths) == sorted(
+            [directory / 'a.png', directory / 'b.jpg', directory / 'c.png'])
+        assert (destination / 'a.png').is_file()
+        assert (destination / 'b.jpg').is_file()
+        assert (directory / 'c.png').is_file()
+
+    def test_existing_destination_file_is_never_overwritten(self,
+                                                            image_list_model,
+                                                            load_images,
+                                                            qtbot, tmp_path,
+                                                            monkeypatch):
+        directory = tmp_path / 'images'
+        load_images(lambda d: [make_image(d / 'a.png')], directory)
+        view, proxy = self._make_view(image_list_model, qtbot)
+        self._select(view, proxy, [0])
+        destination = tmp_path / 'moved'
+        # A different image already at the destination under the same name:
+        # the old per-image `Path.replace` loop silently replaced it.
+        existing = make_image(destination / 'a.png')
+        existing_bytes = existing.read_bytes()
+        self._fake_file_dialog(monkeypatch, destination)
+        reloaded = []
+        view.directory_reload_requested.connect(lambda: reloaded.append(1))
+
+        view.move_selected_images()
+
+        assert (destination / 'a.png').read_bytes() == existing_bytes
+        assert (destination / 'a_1.png').is_file()
+        assert reloaded == [1]

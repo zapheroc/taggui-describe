@@ -50,6 +50,7 @@ from dialogs.find_duplicates_dialog import (
     MODE_NEAR_DUPPLICATES, FindDuplicatesDialog, _DuplicateScanTask,
     _SimilarGroup, _elide, _format_modified, _format_size, _group_members,
     _member_image, choose_keeper, describe_relation)
+from models.image_list_model import RefreshResult
 from models.image_storage import (
     buffer_phash_row, flush_phash_cache, load_ignored_groups, load_phashes,
     load_similarity_kept, store_ignored_group, update_similarity_kept)
@@ -555,6 +556,97 @@ class TestDuplicatesAutoScan:
             'The scope "All images" contains 1 image. '
             'At least 2 are needed to look for duplicates.')
 
+    def test_mode_combo_disabled_while_scan_runs(self, make_dialog,
+                                                 load_images, monkeypatch,
+                                                 tmp_path):
+        # Regression (m3): the mode combo used to be changeable mid-scan —
+        # `_on_mode_changed` early-returns while a scanner runs, so the
+        # mode-dependent widgets stayed in the old mode's state and the
+        # in-flight scan's results were discarded under the new mode. The
+        # combo (with the scan and clear-cache buttons) is disabled for the
+        # scan's duration and re-enabled on every scan exit.
+        model, _base, _copy, _unique = _loaded_model(load_images)
+        dialog = make_dialog(model)
+
+        # A no-op `run` keeps the scanner in place: the `finished` signal
+        # never fires, so the scan "runs" until the test finishes it by
+        # hand.
+        monkeypatch.setattr(_DuplicateScanTask, 'run', lambda self: None)
+
+        dialog.start_scan()
+        assert dialog._scanner is not None
+        assert not dialog.mode_combo_box.isEnabled()
+        assert not dialog.scan_button.isEnabled()
+        assert not dialog.clear_cache_button.isEnabled()
+
+        # Finish the scan by hand (a canned payload): every control is
+        # re-enabled.
+        dialog._on_exact_scan_finished([], 0)
+        assert dialog._scanner is None
+        assert dialog.mode_combo_box.isEnabled()
+        assert dialog.scan_button.isEnabled()
+        assert dialog.clear_cache_button.isEnabled()
+
+
+class TestExactScanFailure:
+    def test_task_emits_failed_on_unexpected_error(self, monkeypatch):
+        # Regression (m4): an unexpected exception inside the exact-scan
+        # worker used to leave the `finished` signal unemitted — the
+        # dialog's scanner stayed set, the Scan button stayed disabled and
+        # the modal dialog was stuck until closed (an uncaught exception
+        # in `QRunnable.run` does not abort the process in this PySide6
+        # build — it prints and continues). `run` now catches it and
+        # emits `failed` instead, the mirror of `_PhashScanTask`.
+        registry = set()
+        task = _DuplicateScanTask([], 1, registry)
+        failed = []
+        finished = []
+        task.failed.connect(lambda message: failed.append(message))
+        task.finished.connect(
+            lambda groups, skipped: finished.append((groups, skipped)))
+
+        def _boom():
+            raise RuntimeError('boom')
+        monkeypatch.setattr(task, '_scan_groups', _boom)
+
+        task.run()  # must not raise
+
+        assert failed == ['boom']
+        assert finished == []
+        # The task removed itself from the registry (the `finally`).
+        assert task not in registry
+
+    def test_scan_failure_unsticks_the_dialog(self, make_dialog,
+                                              load_images, monkeypatch):
+        model, _base, _copy, _unique = _loaded_model(load_images)
+        dialog = make_dialog(model)
+
+        messages = []
+
+        def _critical(parent, title, message):
+            messages.append((title, message))
+        monkeypatch.setattr(fdd.QMessageBox, 'critical', _critical)
+
+        # The worker "runs" and fails immediately: the real `run` is
+        # replaced by the call it makes after catching the exception, so
+        # the real signal wiring (`scanner.failed.connect` in
+        # `_start_exact_scan`) is what is under test.
+        monkeypatch.setattr(
+            _DuplicateScanTask, 'run',
+            lambda self: self._emit_failed('boom'))
+
+        dialog.start_scan()
+        assert dialog._scanner is not None
+
+        _wait_for_scanner(dialog)
+        # The failure path is mode-agnostic: the scanner is released, the
+        # scan controls are re-enabled and the error is reported.
+        assert dialog._scanner is None
+        assert dialog.mode_combo_box.isEnabled()
+        assert dialog.scan_button.isEnabled()
+        assert dialog.clear_cache_button.isEnabled()
+        assert messages == [('Find Duplicates', 'The scan failed: boom')]
+
 
 class TestDuplicatesRendering:
     @pytest.fixture
@@ -897,6 +989,9 @@ def _synth_near_scan(dialog, threshold, links=None, mirrored=False,
     dialog._applied_threshold = threshold
     dialog._scanned_mirrored = mirrored
     dialog._scanned_paths = frozenset(image.path for image in model.images)
+    # A real `_start_near_scan` records the full model's path set too.
+    dialog._scanned_model_paths = frozenset(
+        image.path for image in model.images)
 
 
 class TestNearGrouping:
@@ -1333,6 +1428,79 @@ class TestNearKeptPicks:
         dialog._forget_kept_picks([model.images[0].content_hash])
         assert load_similarity_kept(dialog.db_path) == {}
         assert dialog._kept_picks == {}
+
+
+# --- The near-scan state and a model that changed behind the dialog -----------
+#
+# In Near Duplicates mode the cached neighbor lists and row indexes index
+# the model list AS OF SCAN TIME, while the dialog's own destructive
+# actions reload the directory (the fast-diff path) and remove rows behind
+# the modal dialog. Regrouping over that stale state (the "Show ignored"
+# toggle, "Clear group ignores") resolved stale row indexes: an IndexError
+# when the removed row was in front, or groups built from the wrong images
+# when it was behind. A destructive action resets the scan state (so the
+# regroup is simply unavailable), and `_apply_grouping` refuses to regroup
+# over a model that no longer matches the scan's.
+
+
+class TestNearScanStateAfterModelChange:
+    @staticmethod
+    def _two_group_dialog(make_dialog, load_images):
+        """A shown near-mode dialog whose synthesized scan grouped four
+        distinct images into two linked pairs (two groups)."""
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (200, 100)),
+                        ('c.png', (64, 48)), ('d.png', (300, 100))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10, links={(0, 1): 3, (2, 3): 3})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 2
+        return dialog, model
+
+    def test_per_group_delete_resets_the_scan_state(
+            self, make_dialog, load_images, trash_stub, stubbed_dialogs):
+        dialog, model = self._two_group_dialog(make_dialog, load_images)
+        assert dialog._scanned_model_paths is not None
+
+        dialog._group_cards[0]._on_group_delete()
+
+        # The acted-on group is removed in place (the other one is still
+        # shown), the reload ran — and the cached pHash state (the
+        # neighbor lists, hashes and row indexes that index the model as
+        # of the scan) is invalidated: the reload removed rows behind
+        # this dialog, so it must not be re-resolved by a later regroup.
+        assert len(dialog._group_cards) == 1
+        assert dialog._reloads == [1]
+        assert dialog._neighbors == []
+        assert dialog._hashes_keys == []
+        assert dialog._hash_rows == {}
+        assert dialog._scanned_model_paths is None
+
+    def test_regroup_refuses_a_model_that_changed_since_the_scan(
+            self, make_dialog, load_images):
+        dialog, model = self._two_group_dialog(make_dialog, load_images)
+
+        # Simulate the reload a destructive action performs: one row
+        # disappears from the model (the fast-diff path) while the cached
+        # scan state still indexes the old model list.
+        removed = model.images[0].path
+        model.apply_refresh_result(
+            RefreshResult(removed.parent, [], {removed}, {}))
+
+        # Toggling "Show ignored" regroups from the cached state: it must
+        # refuse instead of resolving the stale row indexes (the pre-fix
+        # IndexError). The second toggle hits the now-empty neighbor
+        # lists and leaves the cleared state alone.
+        dialog.show_ignored_check_box.setChecked(False)
+        dialog.show_ignored_check_box.setChecked(True)
+
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+        assert dialog._neighbors == []
+        assert dialog._scanned_model_paths is None
+        assert 'changed since the last scan' in dialog.status_label.text()
+        assert not dialog._actions_enabled
 
 
 # --- The destructive and other group actions ----------------------------------

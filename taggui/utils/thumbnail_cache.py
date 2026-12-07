@@ -33,7 +33,9 @@ THUMBNAIL_CACHE_JPEG_QUALITY = 90
 
 def get_thumbnail_cache_dir() -> Path:
     """
-    The on-disk thumbnail cache directory, created if needed.
+    The on-disk thumbnail cache directory, created if needed (and possible:
+    an uncreatable directory is not an error, it just means there is no
+    cache — see the module docstring).
 
     The platform cache directory (disposable by convention), in an
     application-specific subdirectory so that other applications' caches —
@@ -49,7 +51,15 @@ def get_thumbnail_cache_dir() -> Path:
         xdg_cache = os.environ.get('XDG_CACHE_HOME', '')
         base = Path(xdg_cache) if xdg_cache else Path.home() / '.cache'
     cache_dir = base / 'taggui-describe' / 'thumbnails'
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # An uncreatable cache directory (permissions, a regular file
+        # blocking the path, a read-only file system) simply means there is
+        # no cache: every operation degrades to that (a missing file loads
+        # as a null image, saves are guarded, size/eviction treat a missing
+        # directory as "no cache").
+        pass
     return cache_dir
 
 
@@ -123,8 +133,12 @@ def mark_thumbnail_used(cache_path: Path) -> None:
 
 
 def _is_cache_file(path: Path) -> bool:
-    # `.tmp` files are leftovers from an interrupted save.
-    return path.is_file() and path.suffix in ('.jpg', '.tmp')
+    # A finished thumbnail. `.tmp` files are in-flight/crash-leftover save
+    # artifacts (`save_thumbnail`): they are cleaned up by `clear_cache`
+    # but never count as cache entries — a leftover must not push the
+    # cache over its size limit (evicting valid entries), and an in-flight
+    # save's temp file must never be evicted.
+    return path.is_file() and path.suffix == '.jpg'
 
 
 def get_cache_size_bytes() -> int:
@@ -146,7 +160,9 @@ def clear_cache() -> int:
     deleted = 0
     try:
         for path in cache_dir.iterdir():
-            if _is_cache_file(path):
+            # Both finished thumbnails and leftover temp files (see
+            # `_is_cache_file` for why the latter are not cache entries).
+            if path.is_file() and path.suffix in ('.jpg', '.tmp'):
                 try:
                     path.unlink()
                     deleted += 1

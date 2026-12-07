@@ -214,6 +214,11 @@ class TestGetSettingGroups:
         for groups in (TRANSFORMERS_GROUPS, PIXAI_TAGGER_GROUPS,
                        WD_TAGGER_GROUPS, LLAMA_GROUPS):
             assert groups
+        # Regression (n1): the group values are the user-visible labels
+        # (`_register` renders `group.value` as the row label) — this one
+        # shipped with a typo ("csptions").
+        assert (SettingGroup.REMOVE_TAG_SEPARATORS.value
+                == 'Remove tag separators in captions')
         # The shared rows are in the families that show them.
         assert SHARED_GROUPS < TRANSFORMERS_GROUPS
         assert SHARED_GROUPS < LLAMA_GROUPS

@@ -503,7 +503,10 @@ class MainWindow(QMainWindow):
         scanner = RefreshScanner(
             self.directory_path, get_image_suffixes(),
             self.image_list_model.storage,
-            self.image_list_model.snapshot_file_times(),
+            # A copy of the loaded images: the scanner stat's them (the
+            # snapshot baseline) in its worker thread, so the GUI thread
+            # does only this cheap copy.
+            list(self.image_list_model.images),
             self.image_list_model._running_tasks)
         scanner.refresh_complete.connect(self.on_refresh_complete)
         self._refresh_scanner = scanner

@@ -7,8 +7,8 @@ symlink fallback of a move export, and which sources a move removes) is
 tested in `test_image_export.py`, and the `trash_images` helper (recoverable
 delete + shared-caption safety) in `test_image_moves.py`. This file tests the
 dialog's wiring: the pre-move confirmation, the per-image "only after
-exported" guarantee, the in-place exclusion, the failed-export exclusion, and
-the reload callback.
+exported" guarantee, the in-place exclusion, the failed-export exclusion, the
+reload callback, and the reporting of a failed output-folder listing.
 """
 import os
 from pathlib import Path
@@ -225,3 +225,46 @@ def test_move_export_confirms_before_moving(
     dialog.export()
     # A confirmation warning about the move was shown.
     assert any('moved' in (box.text() or '') for box in confirm_yes)
+
+
+def test_export_listing_failure_is_reported_and_stops(
+        load_images, make_export_dialog, tmp_path, monkeypatch):
+    # Regression (m10): `plan_export_names` (which lists the output folder
+    # first) was called with no error handling — a `PermissionError` from an
+    # unreadable output folder escaped the slot with a traceback and no
+    # message to the user. It is reported and the export stops.
+    def populate(directory):
+        make_image(directory / 'a.png')
+    model = load_images(populate)
+    output = tmp_path / 'out'
+    dialog = make_export_dialog(model, lambda: None)
+    _prepare(dialog, output)
+
+    def _denied(destination):
+        raise PermissionError('denied')
+    # `plan_export_names` looks the helper up in the `image_export` module
+    # globals, so patching the definition site reaches it (the dialog's
+    # `plan_export_names` binding is unaffected).
+    import models.image_export as image_export_module
+    monkeypatch.setattr(image_export_module, 'list_existing_names', _denied)
+
+    criticals = []
+
+    def _critical(parent, title, text):
+        criticals.append(text)
+        return QMessageBox.StandardButton.Ok
+    # `stubbed_dialogs` stubs the static; re-patch it (LIFO) to record.
+    monkeypatch.setattr(QMessageBox, 'critical', staticmethod(_critical))
+
+    export_calls = []
+    import dialogs.export_images_dialog as dialog_module
+    monkeypatch.setattr(dialog_module, 'export_images',
+                        lambda *args, **kwargs: export_calls.append(None))
+
+    dialog.export()  # must not raise
+
+    assert len(criticals) == 1
+    assert 'Could not list the files' in criticals[0]
+    assert 'denied' in criticals[0]
+    assert not export_calls          # the export itself was never reached
+    assert not output.exists()       # ... so the folder was not created
