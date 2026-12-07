@@ -483,6 +483,37 @@ class TestLoadTimeSort:
         # `sorted()` call, no reset).
         assert model._sort_loaded_images() is False
 
+    def test_load_with_persisted_sort_starts_one_full_thumbnail_pass(
+            self, image_list_model, load_images, monkeypatch):
+        # Regression (R2): M1 made the reorder restart the thumbnail pass,
+        # but `on_directory_loaded` then started ANOTHER full pass at the
+        # end of the load, invalidating the first — with a persisted
+        # non-default sort, every image was decoded twice on every load.
+        # Stall every thumbnail task: it runs, emits nothing, and never
+        # leaves the registry (the real `run`'s cleanup never runs), so
+        # `model._running_tasks` counts every task ever created.
+        monkeypatch.setattr(ThumbnailGenerationTask, 'run',
+                            lambda self: None)
+        _set_sort(get_settings(), ImageListSortBy.TAG_COUNT.value)
+        model = load_images(_standard_directory)
+        assert _names(model) == ['c.png', 'b.png', 'a.png']  # reordered
+        # Exactly two passes: the per-chunk one (len images, discarded by
+        # the load-end bump) and ONE full one — the reorder's (the
+        # load-end pass is gated on `reordered`).
+        assert len(model._running_tasks) == 2 * len(model.images)
+
+    def test_default_load_starts_the_load_end_thumbnail_pass(
+            self, image_list_model, load_images, monkeypatch):
+        # The load-end pass must still run when the load's sort did not
+        # reorder (the R2 gate is on `reordered`, not on the sort
+        # settings).
+        monkeypatch.setattr(ThumbnailGenerationTask, 'run',
+                            lambda self: None)
+        model = load_images(_standard_directory)
+        # Per-chunk pass (discarded by the load-end bump) + the load-end
+        # full pass.
+        assert len(model._running_tasks) == 2 * len(model.images)
+
     def test_load_applies_the_persisted_sort(self, image_list_model,
                                              load_images):
         def populate(directory):

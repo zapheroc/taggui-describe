@@ -87,7 +87,12 @@ def plan_export_names(images: list[Image], destination: Path,
     will overwrite. Caption files are never overwritten: an image is never
     planned under a stem whose caption file is already in `destination` (or
     claimed by an earlier image of this batch), so it is renamed instead
-    (consistent with `move_images_to_folder`'s never-overwrite).
+    (consistent with `move_images_to_folder`'s never-overwrite). The one
+    exception is an image exported in place (the destination is its own
+    folder): it keeps its name — the caption in the destination is its own,
+    and a rename would break the in-place detection (which compares the
+    source with the destination spelled under the planned name) and
+    duplicate the image in its own folder.
 
     Renaming only happens when two images in the export set collide, or
     when an image would be placed next to a caption file it would silently
@@ -114,12 +119,22 @@ def plan_export_names(images: list[Image], destination: Path,
     planned = []
     overrides = []
     for image in images:
-        # Only `used_names` (the batch) restricts the name itself: an image
-        # whose name matches a file already in `destination` keeps it and is
-        # listed in the overrides (the user confirms replacing it). The
-        # caption stems restrict the STEM, whatever the number.
-        name = unique_name(image.path.name, used_names,
-                           existing_caption_stems | used_caption_stems)
+        # An image in its own folder is exported in place (nothing is
+        # copied) and keeps its name: the caption in the destination is its
+        # own (its claim below still protects the rest of the batch), and
+        # the in-place check below must compare the source with the
+        # destination spelled under the image's real name — a rename would
+        # break it and duplicate the image in its own folder.
+        if (image.path.name.casefold() not in used_names
+                and is_in_place(image.path, destination / image.path.name)):
+            name = image.path.name
+        else:
+            # Only `used_names` (the batch) restricts the name itself: an
+            # image whose name matches a file already in `destination` keeps
+            # it and is listed in the overrides (the user confirms replacing
+            # it). The caption stems restrict the STEM, whatever the number.
+            name = unique_name(image.path.name, used_names,
+                               existing_caption_stems | used_caption_stems)
         used_names.add(name.casefold())
         destination_path = destination / name
         same_location = is_in_place(image.path, destination_path)

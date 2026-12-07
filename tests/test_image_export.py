@@ -190,6 +190,35 @@ def test_plan_image_already_in_destination_is_not_an_override(tmp_path):
     assert overrides == []
 
 
+def test_plan_in_place_image_with_own_caption_keeps_its_name(tmp_path):
+    # Regression (R1): the caption-stem restriction (which keeps images
+    # away from caption files they would silently adopt) must not apply to
+    # an in-place image's OWN caption file — the rename it caused would
+    # break the in-place detection (computed after the rename) and
+    # duplicate the image in its own folder.
+    source = make_image(tmp_path / 'out' / 'cat.jpg')
+    (tmp_path / 'out' / 'cat.txt').write_text('own tags\n\n')
+    image = _image(source, tags=['own tags'])
+    planned, overrides = plan_export_names([image], tmp_path / 'out')
+    assert planned[0][1] == tmp_path / 'out' / 'cat.jpg'
+    assert overrides == []
+
+
+def test_plan_in_place_image_still_forbids_its_stem_to_the_batch(tmp_path):
+    # The in-place exemption is for the image's own name only: the stem it
+    # claims for its caption write still forbids the rest of the batch.
+    in_place_source = make_image(tmp_path / 'out' / 'cat.jpg')
+    (tmp_path / 'out' / 'cat.txt').write_text('own tags\n\n')
+    foreign_source = make_image(tmp_path / 'b' / 'cat.png')
+    in_place = _image(in_place_source, tags=['own tags'])
+    foreign = _image(foreign_source, tags=['foreign tags'])
+    planned, overrides = plan_export_names(
+        [in_place, foreign], tmp_path / 'out')
+    stems = [path.stem for _, path in planned]
+    assert stems == ['cat', 'cat_1']
+    assert overrides == []
+
+
 # --- export_images -------------------------------------------------------------------
 
 def test_export_copy_writes_image_and_caption(tmp_path):
@@ -331,6 +360,26 @@ def test_export_image_in_the_destination_folder_keeps_its_file(tmp_path):
     assert result.failed == []
     assert result.exported_images == [tmp_path / 'out' / 'cat.jpg']
     assert (tmp_path / 'out' / 'cat.txt').read_text() == 't\n\n'
+
+
+def test_export_in_place_with_own_caption_writes_nothing(tmp_path):
+    # Regression (R1): exporting an image into its own folder where its own
+    # caption file already exists is a no-op for the image file (the base
+    # behavior). The caption-stem restriction renamed it to `cat_1.jpg`
+    # instead, and the export DUPLICATED it there with a fresh `cat_1.txt`
+    # and no override warning (in move mode the source was then trashed).
+    source = make_image(tmp_path / 'out' / 'cat.jpg', random=False)
+    original = source.read_bytes()
+    caption = tmp_path / 'out' / 'cat.txt'
+    caption.write_text('own tags\n\n')
+    image = _image(source, tags=['own tags'])
+    result = export_images([image], ', ', tmp_path / 'out')
+    assert result.failed == []
+    assert result.exported_images == [tmp_path / 'out' / 'cat.jpg']
+    assert {path.name for path in (tmp_path / 'out').iterdir()} == {
+        'cat.jpg', 'cat.txt'}
+    assert source.read_bytes() == original
+    assert caption.read_text() == 'own tags\n\n'
 
 
 # --- move (symlink fallback) ---------------------------------------------------------

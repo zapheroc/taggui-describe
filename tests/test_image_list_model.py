@@ -1089,6 +1089,48 @@ class TestRefresh:
         assert model.newest_history_item is None
         assert undo_actions
 
+    def test_apply_refresh_result_unchanged_caption_keeps_history(
+            self, make_image_list_model, load_model, tmp_path):
+        # Regression (R4): the scanner reports a `'caption'` entry whenever
+        # the caption file's mtime changed, and `apply_refresh_result`
+        # treated every such entry as a content change (clearing the
+        # position-based undo/redo history and emitting `dataChanged`) —
+        # even when the re-read content equals the in-memory values (a
+        # touch without any content change). Only a real content change
+        # invalidates the history.
+        model = make_image_list_model(backend='text')
+        model = load_model(model, _standard_directory)
+        directory = tmp_path / 'images'
+        b_path = directory / 'b.png'
+
+        # An in-app edit: the undo stack is non-empty and the caption file
+        # holds the edited values (the save wrote them).
+        model.add_tags(['edited'], [model.index(1)])
+        model.save_thread_pool.waitForDone()
+        assert model.undo_stack
+        assert model.newest_history_item is not None
+        assert 'edited' in model.images[1].tags
+
+        # Touch the caption: exact same content, new mtime. The scanner
+        # would report a `'caption'` entry with the unchanged content.
+        caption = b_path.with_suffix('.txt')
+        caption.write_text(caption.read_text())
+        stat = caption.stat()
+        result = RefreshResult(
+            directory, [], {},
+            {b_path: {'caption': (None, stat.st_mtime_ns,
+                                  list(model.images[1].tags),
+                                  model.images[1].description)}})
+        structure_changed, changed_rows = model.apply_refresh_result(result)
+        assert not structure_changed
+        assert changed_rows == []  # pre-fix: [1]
+        # Nothing on disk differs from the in-memory values: the history
+        # survives, and the image values are untouched.
+        assert model.undo_stack
+        assert model.newest_history_item is not None
+        assert 'edited' in model.images[1].tags
+        assert model.images[1].description == 'desc b'
+
     def test_apply_refresh_result_empty_caption_read_does_not_wipe_content(
             self, make_image_list_model, load_model, tmp_path):
         model = make_image_list_model(backend='text')
@@ -1168,6 +1210,32 @@ class TestRefresh:
                     image.path.with_suffix('.txt').stat().st_mtime_ns
         assert len(results) == 1
         assert not results[0].updates
+
+    def test_refresh_scanner_snapshot_failure_still_reports(
+            self, image_list_model, load_images, tmp_path, monkeypatch):
+        # Regression (R3): `_take_snapshot` ran outside `run()`'s error
+        # guard: a failure there would never emit `refresh_complete` (and
+        # the scanner would stay in its registry), disabling refreshes
+        # until the model was rebuilt. The guard now covers both steps.
+        model = load_images(_standard_directory)
+        results = []
+        scanner = RefreshScanner(tmp_path / 'images', get_image_suffixes(),
+                                 model.storage, list(model.images), set())
+        scanner.refresh_complete.connect(lambda result: results.append(result))
+
+        def _boom(self):
+            raise RuntimeError('snapshot failure')
+
+        monkeypatch.setattr(RefreshScanner, '_take_snapshot', _boom)
+        scanner.run()
+        # The empty no-op diff was reported (the same fallback as a scan
+        # failure), and the scanner left its registry.
+        assert len(results) == 1
+        result = results[0]
+        assert not result.added_images
+        assert not result.removed_paths
+        assert not result.updates
+        assert scanner not in scanner.registry
 
 
 # --- Storage switching helpers --------------------------------------------------------

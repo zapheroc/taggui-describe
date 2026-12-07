@@ -380,14 +380,16 @@ class RefreshScanner(QObject, QRunnable):
 
     @Slot()
     def run(self):
-        self.snapshot = self._take_snapshot()
         try:
+            self.snapshot = self._take_snapshot()
             result = self._scan()
         except Exception as exception:
-            # The directory may have been removed or become unreadable while
-            # scanning. Report an empty (no-op) diff so the UI simply skips
-            # this refresh; the next refresh will try again. (Any other error
-            # is handled the same way, so refreshing never stops working.)
+            # The snapshot or the scan may fail (the directory may have been
+            # removed or become unreadable while scanning). Report an empty
+            # (no-op) diff so the UI simply skips this refresh; the next
+            # refresh will try again. (Any other error is handled the same
+            # way, so refreshing never stops working — `refresh_complete`
+            # must always fire, or the refresh stays blocked.)
             if not isinstance(exception, OSError):
                 print(f'Failed to refresh {self.directory_path}: '
                       f'{exception}', file=sys.stderr)
@@ -1143,7 +1145,14 @@ class ImageListModel(QAbstractListModel):
         self.directory_load_worker = None
         self.directory_load_in_progress_changed.emit(False)
         self.directory_loaded.emit()
-        self.start_thumbnail_generation()
+        if not reordered:
+            # The load's sort reordered the rows: `_reorder_images` already
+            # started a full thumbnail pass for exactly these rows (all of
+            # them lack a thumbnail, and nothing can complete a task in
+            # between — the `thumbnail_ready` deliveries are queued behind
+            # this still-running slot), so a pass here would only re-decode
+            # every image.
+            self.start_thumbnail_generation()
 
     def set_tokenizer(self, tokenizer) -> None:
         """Set the token counter used by the `Token count` sort field (set
@@ -1549,15 +1558,21 @@ class ImageListModel(QAbstractListModel):
                         if reread_tags or reread_description:
                             tags = reread_tags
                             description = reread_description
-                    image.tags = tags
-                    image.description = description
-                    # An external caption edit replaced the in-memory tags
-                    # and description: the position-based undo/redo history
-                    # (which would restore the old values and persist them,
-                    # overwriting the edit) is stale now (text-file mode
-                    # only — the scanner reports captions there).
-                    caption_changed = True
-                    changed_rows.append(row)
+                    if (tags != image.tags
+                            or description != image.description):
+                        image.tags = tags
+                        image.description = description
+                        # An external caption edit replaced the in-memory
+                        # tags and description: the position-based
+                        # undo/redo history (which would restore the old
+                        # values and persist them, overwriting the edit) is
+                        # stale now (text-file mode only — the scanner
+                        # reports captions there). An mtime change with
+                        # unchanged content (a touch) is not an edit: the
+                        # in-memory values are still the truth, and the
+                        # history and the tag counter stay as they are.
+                        caption_changed = True
+                        changed_rows.append(row)
 
         if structure_changed or content_changed or caption_changed:
             # The duplicate groups may have changed (files removed, added, or
