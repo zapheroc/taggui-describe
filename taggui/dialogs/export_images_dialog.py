@@ -65,6 +65,9 @@ class ExportImagesDialog(QDialog):
         self.output_folder_line_edit = SettingsLineEdit(
             key='export_directory')
         self.browse_button = QPushButton('Browse...')
+        # Browse must never grab Enter: the default action of the dialog is
+        # to export, so the default button is `export_button`, not Browse.
+        self.browse_button.setAutoDefault(False)
         self.browse_button.clicked.connect(self.browse_output_folder)
         folder_layout = QHBoxLayout()
         folder_layout.addWidget(self.output_folder_line_edit)
@@ -78,7 +81,18 @@ class ExportImagesDialog(QDialog):
         self.export_button = QPushButton('Export')
         self.export_button.clicked.connect(self.export)
         layout.addWidget(self.export_button)
+        # Export is the dialog's default button — set now that it is parented
+        # to the dialog, so the dialog registers it: pressing Enter exports
+        # instead of opening the folder picker, which the first auto-default
+        # button, Browse, would otherwise claim.
+        self.export_button.setDefault(True)
         self.update_export_button()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # The Export button is the dialog's default control: focus it on open
+        # so that Enter (or a click) exports immediately.
+        self.export_button.setFocus()
 
     def get_scope(self) -> Scope:
         """
@@ -255,5 +269,9 @@ class ExportImagesDialog(QDialog):
             moved_count = len(moved)
             if moved_count and callable(self.reload_callback):
                 self.reload_callback()
-        self.show_export_summary(result, moved_count)
+        # A successful export shows no popup: success is implied unless an
+        # image failed to export. Only report the result when something
+        # failed, so a clean export (move or copy) closes straight away.
+        if result.failed:
+            self.show_export_summary(result, moved_count)
         self.accept()

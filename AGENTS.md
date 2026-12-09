@@ -582,7 +582,9 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   (the folder the "Move to folder..." picker opens at — the last folder
   duplicates were moved to, written by `_perform_move`; empty means the
   app's directory, and a remembered folder that no longer exists falls back
-  to it), `similarity_mode`
+  to it), `duplicate_card_size` (50–600, default 140 — the card
+  thumbnail's edge length; the "Card size" slider in the dialog, visible
+  in both modes), `similarity_mode`
   (`'Duplicates'` default), `similarity_phash_max_distance` (6),
   `similarity_match_mirrored` (False), `similarity_show_ignored` (True —
   whether ignored groups are shown in black and white or hidden entirely).
@@ -836,9 +838,53 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   member)` tuples are shared): in Near Duplicates mode a kept image shows
   "✓ Keeping — click to un-keep" and the button un-keeps it, in Duplicates
   mode the checked radio shows "✓ Keeping this image" (disabled). The card
-  thumbnails are the list thumbnails (already decoded)
-  smoothly scaled to 140 px — no separate decode thread. In Near Duplicates
-  mode the cards and the preview also carry the relation text per member
+  thumbnails are the list thumbnails (already decoded) smoothly scaled to
+  the "Card size" slider's value (50–600 px, persisted in
+  `duplicate_card_size`, default 140 — the historical size, visible in
+  both modes) when that size fits within the thumbnail's resolution
+  (~200 px wide); above it, the file is decoded at the card size in the
+  background instead (`_CardPixmapTask`, a fast scaled `QImageReader`
+  decode with the Exif orientation applied) and the card shows a
+  placeholder until the decode lands. The decode is queued *while the
+  card is built*, and the build runs while the group's box is still
+  parentless (`_build_group_cards` builds every box before the swap
+  inserts it, yielding the event loop in between) — a decode that lands
+  inside that window finds no shown card yet (`_update_shown_card_pixmap`
+  only sets the pixmap cache), so the cache is re-applied to the cards
+  when the boxes are inserted (`_reapply_decoded_card_pixmap`, called
+  from `_show_groups` after the swap and from `_add_group_cards` after
+  each insertion): the first paint shows the decoded pixmaps, not the
+  placeholders, without any slider interaction. The slider re-sizes the
+  shown cards
+  in place (debounced ~100 ms), always re-scaling from the *original*
+  source, and the decoded pixmaps are cached per path for the current size
+  only (a size change or a cleared result drops the stale ones). The card
+  row's height and the results container's height are updated as **deltas
+  from the current height, never read from a layout's `sizeHint`**: Qt does
+  not invalidate a layout's size-hint cache when a child is re-sized, so a
+  `sizeHint` read right after re-sizing the labels returns the *previous*
+  size's height (the row lands short — the text below the thumbnails
+  clipped — until a next apply; a fast drag is exactly one debounced
+  apply, so it would stay broken). The row's height is affine in the card
+  size with slope 1 (the thumbnail is the only size-dependent card child,
+  and its fixed height always corresponds to the labels' current size —
+  true at build time, preserved by each apply), so the delta is exact and
+  one apply lands on the target. The container is harder: it is managed by
+  the widget-resizable `QScrollArea`, whose own layout pass re-reads the
+  same stale `sizeHint` and reverts a plain resize (the cache is refreshed
+  only as a side effect of a real geometry pass, so the correction lands
+  two passes late). The card-size apply therefore *pins* the container's
+  height with `setFixedHeight` (a violated size constraint is enforced
+  synchronously, and the scroll area's pass `setGeometry` is clamped to
+  the pinned value) and releases the pin on the next event loop turn (a
+  context-scoped `QTimer.singleShot(0, ...)`, skipped if the dialog dies
+  first) — by then the queued resize has refreshed the hint and the
+  scroll area's `max(viewport, hint)` math is correct again, including the
+  viewport floor a fixed height would override. The `height_delta=0`
+  add/remove path keeps the plain hint-based resize: widget add/remove
+  does invalidate the layout engine, so the hint is fresh there. In Near
+  Duplicates mode the cards and the preview also carry the relation text
+  per member
   (`'Representative'`, `'pHash difference: N / 256'`,
   `'mirrored: N / 256'`). If the group is still collapsed behind its
   "+N more" tile, the preview expands it first (the viewer pages through
