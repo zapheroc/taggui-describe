@@ -52,8 +52,8 @@ does not):
 
 There is **no** web backend, CI, or package manifest
 (`pyproject.toml`/`setup.py`) — it is a plain script-based app. There **is**
-an in-repo pytest suite (`tests/`, ~500 fast tests + a few `slow` ones,
-gated code coverage) — see "Tests".
+an in-repo pytest suite (`tests/`, ~675 tests, gated code coverage) —
+see "Tests".
 
 ## Running it
 
@@ -91,34 +91,38 @@ gated code coverage) — see "Tests".
 
 ## Tests
 
-There is an in-repo pytest suite (`tests/`, 24 test files, ~500 fast tests
-plus 3 `slow` end-to-end pHash-scan tests). It verifies existing behavior —
-it is a regression net, not a spec. The full design, the per-module tier
-plan, and the measured numbers live in `dev_local/testing_plan.md`
-(gitignored — present on some machines; read it if it exists).
+There is an in-repo pytest suite (`tests/`, 30 test files, ~675 tests,
+including 3 `slow` end-to-end pHash-scan tests). It verifies existing
+behavior — it is a regression net, not a spec. The full design, the
+per-module tier plan, and the measured numbers live in
+`dev_local/testing_plan.md` (gitignored — present on some machines; read it
+if it exists).
 
 - **Run it** (repo root, the venv with `requirements-dev.txt` installed):
 
   ```
-  venv-desktop/bin/python -m pytest            # fast default, gated coverage
-  venv-desktop/bin/python -m pytest -m ""      # everything incl. the slow tests
+  venv-desktop/bin/python -m pytest            # the full suite (the default), gated coverage
   venv-desktop/bin/python -m pytest --no-cov tests/test_x.py  # quick subset
   # (also for `--collect-only` or any no-test run: the coverage gate
   # fails when no tests execute)
   ```
 
-  The default run is **headless and dependency-free**: offscreen Qt, no
-  network, no GPU, no display, and none of `torch`/`transformers`/
-  `onnxruntime`/`llama_cpp` are imported (a tier-0 subprocess check asserts
-  this). It is **sequential by contract** — process-global QSettings paths,
-  module globals, and single-writer SQLite DBs make xdist unsound.
-- **Configuration**: `pytest.ini` (`addopts` = `-ra -m "not slow and not
-  heavy" --cov=taggui --cov-fail-under=68`, the `slow`/`heavy` markers) and
-  `.coveragerc` (`source = taggui` — a *directory*, because the app imports
-  as top-level modules — with the gate omitting `run_gui.py` and the
-  real-model backends that only run with a model loaded). The coverage gate
-  fails the run if the total drops below the floor; the floor is
-  baseline-1 and should be **raised** when a change adds tests.
+  The default run is the **full suite**: the 3 `slow` tests add only a
+  second or two, so deselecting them is not worth it (they keep their
+  `slow` marker — `-m "not slow"` skips them if you ever want to). The run
+  is **headless and dependency-free**: offscreen Qt, no network, no GPU,
+  no display, and none of `torch`/`transformers`/`onnxruntime`/
+  `llama_cpp` are imported (a tier-0 subprocess check asserts this). It is
+  **sequential by contract** — process-global QSettings paths, module
+  globals, and single-writer SQLite DBs make xdist unsound.
+- **Configuration**: `pytest.ini` (`addopts` = `-ra --cov=taggui
+  --cov-fail-under=70`, the `slow`/`heavy` markers — `slow` still tags the
+  pHash-scan tests, `heavy` is reserved and unused) and `.coveragerc`
+  (`source = taggui` — a *directory*, because the app imports as top-level
+  modules — with the gate omitting `run_gui.py` and the real-model backends
+  that only run with a model loaded). The coverage gate fails the run if
+  the total drops below the floor; the floor is baseline-1 and should be
+  **raised** when a change adds tests.
 - **Fixtures** (`tests/conftest.py`, `tests/helpers.py`):
   - `fresh_settings` (autouse): clears QSettings before each test; the INI
     itself lives in a session temp dir — the session fixture

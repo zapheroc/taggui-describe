@@ -19,7 +19,8 @@ The Find Duplicates dialog (`taggui/dialogs/find_duplicates_dialog.py`):
   three-state `similarity_kept_images` persistence).
 
 The real pHash scan (which decodes the images and pulls in `imagehash` /
-`scipy`) is marked `slow`: it is excluded from the default run.
+`scipy`) is marked `slow`: it is part of the default run (its overhead is
+too small to be worth deselecting).
 
 The dialog sets `WA_DeleteOnClose`, and its `reload_callback` (recorded in
 `dialog._reloads`) closes over the dialog — as do the group cards and
@@ -2910,8 +2911,9 @@ class TestDestructiveActions:
 # --- End-to-end Near Duplicates scan (slow) -----------------------------------
 #
 # The real `_PhashScanTask` decodes the images and pulls in `imagehash`
-# (and `scipy`) on first use, so these tests are `slow`-marked and
-# excluded from the default run. The fixture images are deterministic,
+# (and `scipy`) on first use, so these tests are `slow`-marked (the
+# default run includes them — the overhead is too small to be worth
+# skipping). The fixture images are deterministic,
 # but the isolated per-test database means no cached record from a prior
 # run can interfere (and `noise` is random, so its content is unique).
 
