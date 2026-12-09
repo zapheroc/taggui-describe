@@ -109,12 +109,16 @@ _DESCRIPTIONS = {
 _CARD_SIZE_MIN = 50
 _CARD_SIZE_MAX = 600
 _CARD_SIZE_DEFAULT = 140
-# The cap on the decoded-pixmap cache (`_card_pixmap_cache`): a card size
-# above the list thumbnail's resolution decodes the image from the file,
-# and the cache is bounded so a pathological result set (hundreds of
-# shown cards) cannot exhaust memory — beyond the cap, cards keep the
-# (upscaled) list-thumbnail placeholder.
-_CARD_PIXMAP_CACHE_CAP = 256
+# The byte budget of the decoded-pixmap cache (`_card_pixmap_cache`): a
+# card size above the list thumbnail's resolution decodes the image from
+# the file, and the cache is bounded by the total pixel bytes it holds
+# (checked when a decode lands, not at queue time — the cache only grows
+# when decodes land, so a queue-time check cannot bound it) so a
+# pathological result set (hundreds of shown cards) cannot exhaust
+# memory. A decode that would overflow the budget is still shown on its
+# cards; it is simply not cached, so a rebuild at the same size
+# re-decodes it.
+_CARD_PIXMAP_CACHE_MAX_BYTES = 512 * 1024 * 1024
 # The debounce (ms) between the card size slider's `valueChanged` and the
 # re-size of the shown cards (a drag fires the signal per pixel).
 _CARD_SIZE_DEBOUNCE_MS = 100
@@ -458,18 +462,21 @@ class _CardPixmapTask(QObject, QRunnable):
     garbage-collected task. The `generation` number lets the dialog
     discard the result when a newer card size superseded it.
 
-    The `finished` signal carries (path, generation, size, image): the
-    decoded image (a `QImage` — created in the worker thread, converted
-    to a `QPixmap` on the GUI thread) or None when the file could not be
-    read or decoded (the card then keeps its placeholder).
+    The `finished` signal carries (key, path, generation, size, image):
+    the cache key (the image's content hash — byte-identical copies
+    share one decode, see `_card_cache_key`), the decoded file's path,
+    the decoded image (a `QImage` — created in the worker thread,
+    converted to a `QPixmap` on the GUI thread) or None when the file
+    could not be read or decoded (the card then keeps its placeholder).
     """
 
-    finished = Signal(str, int, int, object)
+    finished = Signal(str, str, int, int, object)
 
-    def __init__(self, image_path: Path, size: int, generation: int,
-                 registry: set):
+    def __init__(self, key: str, image_path: Path, size: int,
+                 generation: int, registry: set):
         QObject.__init__(self)
         QRunnable.__init__(self)
+        self.key = key
         self.image_path = image_path
         self.size = size
         self.generation = generation
@@ -487,8 +494,8 @@ class _CardPixmapTask(QObject, QRunnable):
             # surface: the card keeps its placeholder.
             image = None
         try:
-            self.finished.emit(str(self.image_path), self.generation,
-                               self.size, image)
+            self.finished.emit(self.key, str(self.image_path),
+                               self.generation, self.size, image)
         except RuntimeError:
             # The dialog was closed and destroyed while the decode was
             # running; there is no one to notify.
@@ -944,6 +951,17 @@ def _group_members(group) -> list:
     return group.members if isinstance(group, _SimilarGroup) else group
 
 
+def _card_cache_key(image: Image) -> str:
+    """The key of the decoded-pixmap cache (and the in-flight-decode set)
+    for `image`: the image's content hash, so byte-identical copies
+    (different paths, the same content — the duplicate groups) share one
+    decode and one cached pixmap instead of one each. A path is only a
+    fallback for an image whose content hash could not be resolved (both
+    scans exclude those from their results, so the fallback is defensive
+    only)."""
+    return image.content_hash or str(image.path)
+
+
 class FindDuplicatesDialog(QDialog):
     def __init__(self, parent, image_list_model: ImageListModel,
                  reload_callback, select_paths_callback=None):
@@ -997,14 +1015,22 @@ class FindDuplicatesDialog(QDialog):
         # placeholders in the preview.
         self._thumbnails: dict = {}
         # The decoded full-image pixmaps the cards show above the list
-        # thumbnail's resolution (image path -> (size, QPixmap)): only the
-        # current card size's entries are kept (a size change drops the
-        # rest) and the cache is bounded by `_CARD_PIXMAP_CACHE_CAP` (see
-        # `_queue_card_decode`). GUI-thread-only.
+        # thumbnail's resolution (the image's content hash ->
+        # (size, QPixmap, pixel bytes) — byte-identical copies share one
+        # entry, see `_card_cache_key`): only the current card size's
+        # entries are kept (a size change drops the rest) and their total
+        # pixel bytes are bounded by `_CARD_PIXMAP_CACHE_MAX_BYTES`
+        # (enforced when a decode lands, see `_on_card_decode_finished`).
+        # GUI-thread-only.
         self._card_pixmap_cache: dict = {}
-        # The image paths with a `_CardPixmapTask` in flight (a size
-        # change supersedes the in-flight decodes, so the set is cleared
-        # when a new size is applied).
+        # The sum of the cached pixmaps' pixel bytes (maintained at the
+        # three places the cache changes: a decode lands, a size change
+        # filters it, and the results are cleared).
+        self._card_pixmap_cache_bytes = 0
+        # The content keys with a `_CardPixmapTask` in flight (byte-
+        # identical copies share one decode; a size change supersedes the
+        # in-flight decodes, so the set is cleared when a new size is
+        # applied).
         self._card_decode_pending: set = set()
         # The generation the in-flight card decodes belong to (bumped by
         # every applied size change; a superseded result is discarded).
@@ -1182,7 +1208,7 @@ class FindDuplicatesDialog(QDialog):
         # remembered; cards built later (a rescan, a regroup, a "+N more"
         # expansion, a mode switch) pick the size up from the slider at
         # build time.
-        self.card_size_label = QLabel('Card size:')
+        self.card_size_label = QLabel('Image size:')
         self.card_size_label.setToolTip(
             'The edge length of the image thumbnails in the groups '
             'below. A change applies to the groups currently shown and '
@@ -1668,6 +1694,7 @@ class FindDuplicatesDialog(QDialog):
         self._card_decode_generation += 1
         self._card_decode_pending.clear()
         self._card_pixmap_cache = {}
+        self._card_pixmap_cache_bytes = 0
         # A fresh scan (or a mode switch, or the post-action reload) builds
         # new groups; the kept picks of the old ones no longer apply.
         self._kept_images.clear()
@@ -1831,8 +1858,10 @@ class FindDuplicatesDialog(QDialog):
         self._card_decode_generation += 1
         self._card_decode_pending.clear()
         self._card_pixmap_cache = {
-            path: entry for path, entry in self._card_pixmap_cache.items()
+            key: entry for key, entry in self._card_pixmap_cache.items()
             if entry[0] == size}
+        self._card_pixmap_cache_bytes = sum(
+            entry[2] for entry in self._card_pixmap_cache.values())
         height_delta = 0
         for group_cards in self._group_cards:
             labels = group_cards.card_thumbnail_labels
@@ -2712,7 +2741,7 @@ class FindDuplicatesDialog(QDialog):
             source = icon.pixmap(icon.availableSizes()[0])
         if source is not None and source.isNull():
             source = None
-        cached = self._card_pixmap_cache.get(str(image.path))
+        cached = self._card_pixmap_cache.get(_card_cache_key(image))
         if cached is not None and cached[0] == size \
                 and not cached[1].isNull():
             pixmap = cached[1]
@@ -2741,27 +2770,28 @@ class FindDuplicatesDialog(QDialog):
         self._thumbnails[str(image.path)] = pixmap
 
     def _queue_card_decode(self, image: Image, size: int):
-        """Queue a background decode of `image` at the card `size` (the
-        in-flight paths are remembered so the same file is not queued
-        twice; a decode that fails simply leaves the placeholder)."""
-        key = str(image.path)
+        """Queue a background decode of `image`'s content at the card
+        `size` (the in-flight contents are remembered, so the same
+        content is not decoded twice — byte-identical copies share one
+        decode — and a decode that fails simply leaves the placeholder).
+
+        There is no cap here: a queued task holds no pixels (the cache
+        is the only persistent memory, and it is bounded by
+        `_CARD_PIXMAP_CACHE_MAX_BYTES` when the decode lands)."""
+        key = _card_cache_key(image)
         if key in self._card_decode_pending:
             return
-        if len(self._card_pixmap_cache) >= _CARD_PIXMAP_CACHE_CAP:
-            # The cache is full (a pathological result set): keep the
-            # placeholder instead of evicting a shown card's pixmap.
-            return
         self._card_decode_pending.add(key)
-        task = _CardPixmapTask(image.path, size,
+        task = _CardPixmapTask(key, image.path, size,
                                self._card_decode_generation,
                                self._card_decode_tasks)
         task.finished.connect(self._on_card_decode_finished)
         QThreadPool.globalInstance().start(task)
 
-    @Slot(str, int, int, object)
-    def _on_card_decode_finished(self, path: str, generation: int,
+    @Slot(str, str, int, int, object)
+    def _on_card_decode_finished(self, key: str, path: str, generation: int,
                                  size: int, image: object):
-        self._card_decode_pending.discard(path)
+        self._card_decode_pending.discard(key)
         if generation != self._card_decode_generation:
             # A newer size change superseded this decode (its result is
             # for another size): discard it.
@@ -2771,24 +2801,39 @@ class FindDuplicatesDialog(QDialog):
             # placeholder.
             return
         pixmap = QPixmap.fromImage(image)
-        self._card_pixmap_cache[path] = (size, pixmap)
+        # The pixel bytes the pixmap holds (the decoded image's buffer:
+        # stride x height — this PySide6's `QPixmap` exposes no byte
+        # count, and `toImage` would copy the pixels just to measure
+        # them).
+        pixmap_bytes = image.bytesPerLine() * image.height()
+        if self._card_pixmap_cache_bytes + pixmap_bytes \
+                <= _CARD_PIXMAP_CACHE_MAX_BYTES:
+            self._card_pixmap_cache[key] = (size, pixmap, pixmap_bytes)
+            self._card_pixmap_cache_bytes += pixmap_bytes
+        # else: the byte budget is full — the cards still show the
+        # pixmap below, it is just not cached (a rebuild at the same
+        # size re-decodes it).
         # The preview's instant placeholder for this image (the decoded
         # pixmap is a better stand-in than the list thumbnail).
         self._thumbnails[path] = pixmap
-        self._update_shown_card_pixmap(path, pixmap)
+        self._update_shown_cards_pixmap(key, pixmap)
 
-    def _update_shown_card_pixmap(self, path: str, pixmap):
-        """Set the pixmap on the shown card of `path`, if any (the
-        groups' memberships are disjoint, so at most one shown card
-        matches)."""
+    def _update_shown_cards_pixmap(self, key: str, pixmap):
+        """Set the pixmap on every shown card whose member shares the
+        content `key`: byte-identical copies share one decode (see
+        `_queue_card_decode`), so a landing must refresh all of their
+        labels — and each one's entry in `_thumbnails`, the preview's
+        instant placeholder for it."""
         for group_cards in self._group_cards:
             for (card, member), label in zip(group_cards.cards,
                                              group_cards
                                              .card_thumbnail_labels):
-                if str(_member_image(member).path) == path:
-                    label.setText('')
-                    label.setPixmap(pixmap)
-                    return
+                image = _member_image(member)
+                if _card_cache_key(image) != key:
+                    continue
+                label.setText('')
+                label.setPixmap(pixmap)
+                self._thumbnails[str(image.path)] = pixmap
 
     def _reapply_decoded_card_pixmap(self, group_cards):
         """Re-apply the landed file decodes to a just-inserted group's
@@ -2799,22 +2844,26 @@ class FindDuplicatesDialog(QDialog):
         `_build_group_cards`: every box is built before the swap inserts
         it, the event loop being yielded in between). A decode that
         completes inside that window lands before any of the group's
-        cards is shown: `_update_shown_card_pixmap` finds no label and
+        cards is shown: `_update_shown_cards_pixmap` finds no label and
         only the pixmap cache is set — the card would otherwise keep its
         placeholder until a size change re-resolves it. Re-applying the
         cache once the box is inserted closes the window (a decode that
-        lands later still takes the normal `_update_shown_card_pixmap`
+        lands later still takes the normal `_update_shown_cards_pixmap`
         path)."""
         size = self.card_size
         for (card, member), label in zip(group_cards.cards,
                                          group_cards
                                          .card_thumbnail_labels):
-            cached = self._card_pixmap_cache.get(
-                str(_member_image(member).path))
+            image = _member_image(member)
+            cached = self._card_pixmap_cache.get(_card_cache_key(image))
             if cached is not None and cached[0] == size \
                     and not cached[1].isNull():
                 label.setText('')
                 label.setPixmap(cached[1])
+                # The decode landed before the card was shown, so
+                # `_thumbnails` (the preview's instant placeholder) still
+                # holds the placeholder state for it: refresh it too.
+                self._thumbnails[str(image.path)] = cached[1]
 
     def _show_preview(self, group_cards, member):
         """Open a large preview that can cycle through the group's images

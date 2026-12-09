@@ -181,11 +181,20 @@ def _wait_for_card_size(dialog, size: int, timeout: float = 120.0):
         time.sleep(0.01)
 
 
-def _wait_for_card_decode(dialog, path: str, timeout: float = 120.0):
-    """Pump the event loop until the background decode of `path` has
-    landed (its decoded pixmap is in the dialog's `_card_pixmap_cache`)."""
+def _wait_for_card_decode(dialog, image, timeout: float = 120.0):
+    """Pump the event loop until the background decode of `image`'s
+    content has landed and been processed: the landing then holds the
+    decoded pixmap in `_thumbnails` (it writes it even when the byte
+    budget skips the cache). The caller must have already ensured the
+    decode was queued (the initial build, or a `_wait_for_card_size`
+    after a slider change): until then the pending set is empty and
+    `_thumbnails` still holds the previous size's pixmap, so the
+    condition would be true for the wrong reason."""
+    key = fdd._card_cache_key(image)
+    path = str(image.path)
     deadline = time.time() + timeout
-    while path not in dialog._card_pixmap_cache:
+    while key in dialog._card_decode_pending or \
+            dialog._thumbnails.get(path) is None:
         if time.time() > deadline:
             raise AssertionError('card decode did not finish')
         QApplication.processEvents()
@@ -557,13 +566,13 @@ class TestCardPixmapTask:
     decode of the file at a size that fits the card, off the UI thread."""
 
     @staticmethod
-    def _run(path, size):
+    def _run(path, size, key=None):
         registry: set = set()
-        task = fdd._CardPixmapTask(path, size, 1, registry)
+        task = fdd._CardPixmapTask(key or str(path), path, size, 1, registry)
         assert task in registry  # the registry holds a strong reference
         result = []
-        task.finished.connect(lambda p, g, s, img: result.append(
-            (p, g, s, img)))
+        task.finished.connect(lambda k, p, g, s, img: result.append(
+            (k, p, g, s, img)))
         task.run()
         assert len(result) == 1
         return task, result[0], registry
@@ -572,32 +581,43 @@ class TestCardPixmapTask:
         # A 1000x750 source decoded at a card size of 300: the fast scaled
         # decode fits the box at the image's aspect ratio (300x225).
         big = make_image(tmp_path / 'big.png', size=(1000, 750), random=False)
-        task, (path, gen, size, image), registry = self._run(big, 300)
-        assert path == str(big)
+        task, (key, path, gen, size, image), registry = self._run(big, 300)
+        assert (key, path) == (str(big), str(big))
         assert (gen, size) == (1, 300)
         assert image is not None and not image.isNull()
         assert (image.width(), image.height()) == (300, 225)
         assert task not in registry  # removed when done
 
+    def test_carries_the_content_key(self, tmp_path):
+        # The `finished` payload leads with the cache key (the content
+        # hash the dialog passed in, not the path): byte-identical copies
+        # share one decode through it.
+        big = make_image(tmp_path / 'big.png', size=(1000, 750),
+                         random=False)
+        _task, (key, _path, _gen, _size, _image), _registry = \
+            self._run(big, 300, key='the-content-hash')
+        assert key == 'the-content-hash'
+
     def test_tiny_source_fits_the_card(self, tmp_path):
         # A source smaller than the card is scaled to fill the card's box
         # at its aspect ratio (the same convention as the list thumbnails,
         # which also scale a 64x48 image up to the thumbnail width).
-        small = make_image(tmp_path / 'small.png', size=(64, 48), random=False)
-        _task, (_p, _g, _s, image), _registry = self._run(small, 300)
+        small = make_image(tmp_path / 'small.png', size=(64, 48),
+                           random=False)
+        _task, (_k, _p, _g, _s, image), _registry = self._run(small, 300)
         assert image is not None and not image.isNull()
         assert (image.width(), image.height()) == (300, 225)
 
     def test_undecodable_file_yields_none(self, tmp_path):
         bad = tmp_path / 'bad.png'
         bad.write_bytes(b'this is not an image')
-        _task, (_p, _g, _s, image), registry = self._run(bad, 300)
+        _task, (_k, _p, _g, _s, image), registry = self._run(bad, 300)
         assert image is None  # the card keeps its placeholder
         assert _task not in registry
 
     def test_missing_file_yields_none(self, tmp_path):
         missing = tmp_path / 'missing.png'
-        _task, (_p, _g, _s, image), registry = self._run(missing, 300)
+        _task, (_k, _p, _g, _s, image), registry = self._run(missing, 300)
         assert image is None
         assert _task not in registry
 
@@ -774,11 +794,11 @@ class TestCardSize:
         # background decode; the label is re-sized and a placeholder shown
         # until it lands.
         dialog.card_size_slider.setValue(300)
-        _wait_for_card_size(dialog, 300)
+        _wait_for_card_size(dialog, 300)  # the apply queued the decode
         assert label.size() == QSize(300, 300)
-        _wait_for_card_decode(dialog, str(member.path))
-        assert str(member.path) in dialog._card_pixmap_cache
-        size, pixmap = dialog._card_pixmap_cache[str(member.path)]
+        _wait_for_card_decode(dialog, member)
+        size, pixmap, _bytes = dialog._card_pixmap_cache[
+            fdd._card_cache_key(member)]
         assert size == 300
         assert not pixmap.isNull()
         assert (pixmap.width(), pixmap.height()) == (300, 225)
@@ -792,14 +812,16 @@ class TestCardSize:
         inserts them, yielding the event loop in between). A decode that
         completes inside that window — routinely, once the result set is
         large enough that the build's yields outlast a decode — landed
-        before any card of it was shown: `_update_shown_card_pixmap` found
-        no label and only the pixmap cache was set, so the first paint
-        showed the upscaled-thumbnail placeholder until the card-size
+        before any card of it was shown: `_update_shown_cards_pixmap`
+        found no label and only the pixmap cache was set, so the first
+        paint showed the upscaled-thumbnail placeholder until the card-size
         slider was moved (its re-resolve hit the cache). The shown cards
         must carry the decoded pixmaps right after the initial build.
 
         The decode is made synchronous (`_queue_card_decode` runs the task
-        inline) so it is guaranteed to land inside the build window."""
+        inline) so it is guaranteed to land inside the build window. The
+        replica mirrors the real method (including its content key, via
+        `_card_cache_key`) so it cannot drift from it."""
         def populate(directory):
             # Random pixels: the file decode (a 400x300 downscale of the
             # 1000x750 source) and the placeholder (the 200x150 thumbnail
@@ -816,14 +838,11 @@ class TestCardSize:
         original_queue = dialog._queue_card_decode
 
         def queue_inline(image, size):
-            key = str(image.path)
+            key = fdd._card_cache_key(image)
             if key in dialog._card_decode_pending:
                 return
-            if len(dialog._card_pixmap_cache) \
-                    >= fdd._CARD_PIXMAP_CACHE_CAP:
-                return
             dialog._card_decode_pending.add(key)
-            task = fdd._CardPixmapTask(image.path, size,
+            task = fdd._CardPixmapTask(key, image.path, size,
                                        dialog._card_decode_generation,
                                        dialog._card_decode_tasks)
             task.finished.connect(dialog._on_card_decode_finished)
@@ -841,9 +860,11 @@ class TestCardSize:
                                           .card_thumbnail_labels):
             image = _member_image(member)
             # 400 is above the 200x150 thumbnails' resolution, so every
-            # card was decoded from the file: the decoded pixmap is
-            # cached and the card shows it, not the placeholder.
-            cached = dialog._card_pixmap_cache.get(str(image.path))
+            # card was decoded from the file (the two copies share the
+            # content's one decode): the decoded pixmap is cached and the
+            # card shows it, not the placeholder.
+            cached = dialog._card_pixmap_cache.get(
+                fdd._card_cache_key(image))
             assert cached is not None and cached[0] == 400
             assert not cached[1].isNull()
             # The label carries the decoded pixmap (QPixmap's `==` is an
@@ -888,17 +909,106 @@ class TestCardSize:
         dialog.show()
         _wait_for_scanner(dialog)
         dialog.card_size_slider.setValue(300)
+        _wait_for_card_size(dialog, 300)  # the apply queued the decode
         group_cards = dialog._group_cards[0]
         member = _member_image(group_cards.cards[0][1])
-        _wait_for_card_decode(dialog, str(member.path))
+        _wait_for_card_decode(dialog, member)
         generation = dialog._card_decode_generation
         assert dialog._card_pixmap_cache
+        assert dialog._card_pixmap_cache_bytes > 0
         # Clearing the results supersedes the decodes (a newer size) and
         # drops the cached pixmaps.
         dialog._clear_results()
         assert dialog._card_pixmap_cache == {}
+        assert dialog._card_pixmap_cache_bytes == 0
         assert dialog._card_decode_pending == set()
         assert dialog._card_decode_generation == generation + 1
+
+    def test_identical_copies_share_one_decode_per_content(
+            self, make_dialog, load_images):
+        """Byte-identical copies (different paths, the same content)
+        share one decode and one cached pixmap: the cache and the
+        in-flight set are keyed by the image's content hash, not its
+        path — a 100-copy group would otherwise decode the same file
+        100 times and cache 100 identical pixmaps."""
+        def populate(directory):
+            base = make_image(directory / 'base.png', size=(1000, 750))
+            copy1 = make_duplicate(base, directory / 'copy1.png')
+            copy2 = make_duplicate(base, directory / 'copy2.png')
+            return base, copy1, copy2
+        model = load_images(populate)
+        _wait_for_thumbnails(model)
+        get_settings().setValue('duplicate_card_size', 400)
+        dialog = make_dialog(model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+        assert len(dialog._group_cards) == 1
+        group_cards = dialog._group_cards[0]
+        assert len(group_cards.cards) == 3
+        member = _member_image(group_cards.cards[0][1])
+        key = fdd._card_cache_key(member)
+        _wait_for_card_decode(dialog, member)
+        # One decode, one cache entry: the three copies share the
+        # content's hash, not three path keys.
+        assert list(dialog._card_pixmap_cache) == [key]
+        cached = dialog._card_pixmap_cache[key]
+        assert cached[0] == 400
+        assert not cached[1].isNull()
+        assert (cached[1].width(), cached[1].height()) == (400, 300)
+        assert dialog._card_pixmap_cache_bytes == cached[2]
+        assert dialog._card_decode_pending == set()
+        assert dialog._card_decode_tasks == set()  # the registry drained
+        # Every card of the group shows the shared decoded pixmap.
+        for (_card, m), label in zip(group_cards.cards,
+                                     group_cards.card_thumbnail_labels):
+            assert fdd._card_cache_key(_member_image(m)) == key
+            label_pixmap = label.pixmap()
+            assert label_pixmap.cacheKey() != 0
+            assert label_pixmap.cacheKey() == cached[1].cacheKey()
+
+    def test_byte_budget_bounds_the_cache(self, make_dialog, load_images,
+                                          monkeypatch):
+        """A decode that would overflow the byte budget is still shown
+        on its cards (the landing updates the labels) but is not cached,
+        so the cache's total pixel bytes stay within the budget. The
+        old count cap checked at queue time gave no such guarantee: the
+        cache only grows when decodes land, so after a rebuild every
+        card passed the check before the first decode landed."""
+        # Each 400x300 decode (a 1000x750 source at the 400 card size)
+        # is ~480,000 bytes, so at most one of the two distinct contents
+        # fits this budget.
+        monkeypatch.setattr(fdd, '_CARD_PIXMAP_CACHE_MAX_BYTES', 500_000)
+
+        def populate(directory):
+            a = make_image(directory / 'a.png', size=(1000, 750))
+            a_copy = make_duplicate(a, directory / 'a_copy.png')
+            b = make_image(directory / 'b.png', size=(1000, 750))
+            b_copy = make_duplicate(b, directory / 'b_copy.png')
+            return a, a_copy, b, b_copy
+        model = load_images(populate)
+        _wait_for_thumbnails(model)
+        get_settings().setValue('duplicate_card_size', 400)
+        dialog = make_dialog(model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+        assert len(dialog._group_cards) == 2
+        # Both groups' contents were decoded from the file (400 is above
+        # the 200x150 thumbnails' resolution).
+        for group_cards in dialog._group_cards:
+            member = _member_image(group_cards.cards[0][1])
+            _wait_for_card_decode(dialog, member)
+        assert dialog._card_decode_pending == set()
+        # At most one decode was cached; the byte counter tracks it.
+        assert len(dialog._card_pixmap_cache) == 1
+        assert dialog._card_pixmap_cache_bytes == \
+            sum(entry[2] for entry in dialog._card_pixmap_cache.values())
+        assert dialog._card_pixmap_cache_bytes <= 500_000
+        # The uncached content's cards still show the decoded pixmap.
+        for group_cards in dialog._group_cards:
+            for (_card, _member), label in zip(
+                    group_cards.cards, group_cards.card_thumbnail_labels):
+                label_pixmap = label.pixmap()
+                assert label_pixmap.cacheKey() != 0
 
 
 class TestDuplicatesAutoScan:

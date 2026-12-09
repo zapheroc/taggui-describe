@@ -849,7 +849,7 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   card is built*, and the build runs while the group's box is still
   parentless (`_build_group_cards` builds every box before the swap
   inserts it, yielding the event loop in between) — a decode that lands
-  inside that window finds no shown card yet (`_update_shown_card_pixmap`
+  inside that window finds no shown card yet (`_update_shown_cards_pixmap`
   only sets the pixmap cache), so the cache is re-applied to the cards
   when the boxes are inserted (`_reapply_decoded_card_pixmap`, called
   from `_show_groups` after the swap and from `_add_group_cards` after
@@ -857,8 +857,18 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   placeholders, without any slider interaction. The slider re-sizes the
   shown cards
   in place (debounced ~100 ms), always re-scaling from the *original*
-  source, and the decoded pixmaps are cached per path for the current size
-  only (a size change or a cleared result drops the stale ones). The card
+  source. The decoded pixmaps are cached per **content hash** (the
+  image's `content_hash`, path only when it is unresolvable — both scans
+  exclude unhashed images, so the fallback is defensive) for the current
+  size only (a size change or a cleared result drops the stale ones), so
+  byte-identical copies share one decode and one cached pixmap; a
+  landing refreshes *every* shown card of the content. The cache is
+  bounded by a total pixel-byte budget
+  (`_CARD_PIXMAP_CACHE_MAX_BYTES`, checked when a decode **lands** — a
+  queue-time check cannot bound it, since the cache only grows when
+  decodes land): a decode that would overflow the budget is still shown
+  on its cards, just not cached (a rebuild at the same size re-decodes
+  it). The card
   row's height and the results container's height are updated as **deltas
   from the current height, never read from a layout's `sizeHint`**: Qt does
   not invalidate a layout's size-hint cache when a child is re-sized, so a
