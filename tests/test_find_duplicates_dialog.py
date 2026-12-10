@@ -42,6 +42,7 @@ import pytest
 from PIL import Image as PilImage
 from PySide6.QtCore import (QCoreApplication, QEvent, QSize, QThreadPool,
                             Qt)
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QRadioButton
 
@@ -185,8 +186,9 @@ def _wait_for_card_size(dialog, size: int, timeout: float = 120.0):
 def _wait_for_card_decode(dialog, image, timeout: float = 120.0):
     """Pump the event loop until the background decode of `image`'s
     content has landed and been processed: the landing then holds the
-    decoded pixmap in `_thumbnails` (it writes it even when the byte
-    budget skips the cache). The caller must have already ensured the
+    decoded pixmap in `_thumbnails` (it writes it for every landing —
+    the byte budget evicts to fit, it never skips one). The caller must
+    have already ensured the
     decode was queued (the initial build, or a `_wait_for_card_size`
     after a slider change): until then the pending set is empty and
     `_thumbnails` still holds the previous size's pixmap, so the
@@ -969,12 +971,17 @@ class TestCardSize:
 
     def test_byte_budget_bounds_the_cache(self, make_dialog, load_images,
                                           monkeypatch):
-        """A decode that would overflow the byte budget is still shown
-        on its cards (the landing updates the labels) but is not cached,
-        so the cache's total pixel bytes stay within the budget. The
-        old count cap checked at queue time gave no such guarantee: the
-        cache only grows when decodes land, so after a rebuild every
-        card passed the check before the first decode landed."""
+        """A decode that would overflow the byte budget evicts the
+        oldest cached entries until it fits, so the cache's total pixel
+        bytes stay within the budget while every landing is still cached
+        (the cards show the decoded pixmaps either way — an evicted
+        entry's labels keep their copies). The old drop-on-overflow left
+        such a landing uncached: one that landed while the group's box
+        was still parentless was then lost entirely (the card kept its
+        upscaled-thumbnail placeholder). The old count cap, checked at
+        queue time, gave no byte bound at all: the cache only grows when
+        decodes land, so after a rebuild every card passed the check
+        before the first decode landed."""
         # Each 400x300 decode (a 1000x750 source at the 400 card size)
         # is ~480,000 bytes, so at most one of the two distinct contents
         # fits this budget.
@@ -999,17 +1006,205 @@ class TestCardSize:
             member = _member_image(group_cards.cards[0][1])
             _wait_for_card_decode(dialog, member)
         assert dialog._card_decode_pending == set()
-        # At most one decode was cached; the byte counter tracks it.
+        # Exactly one decode is cached — the later landing evicted the
+        # earlier one (the budget fits one of the ~480,000-byte 400x300
+        # decodes, not two); the byte counter tracks it.
         assert len(dialog._card_pixmap_cache) == 1
         assert dialog._card_pixmap_cache_bytes == \
             sum(entry[2] for entry in dialog._card_pixmap_cache.values())
         assert dialog._card_pixmap_cache_bytes <= 500_000
-        # The uncached content's cards still show the decoded pixmap.
+        # The evicted content's cards still show the decoded pixmap
+        # (their labels hold copies of it).
         for group_cards in dialog._group_cards:
             for (_card, _member), label in zip(
                     group_cards.cards, group_cards.card_thumbnail_labels):
                 label_pixmap = label.pixmap()
                 assert label_pixmap.cacheKey() != 0
+
+    def test_show_more_groups_caches_decodes_that_land_during_the_build(
+            self, make_dialog, load_images, monkeypatch):
+        """Regression: "Show next 100 groups" appended groups whose cards
+        showed only some of the decoded pixmaps. The appended boxes are
+        built parentless before they are inserted (`_add_group_cards`
+        builds the batch, then inserts it one box at a time), and a
+        decode that lands inside that window finds no shown card — only
+        the pixmap cache is set, so the post-insertion re-apply
+        (`_reapply_decoded_card_pixmap`) is the only thing that can still
+        show it. It reads only the cache: under the old drop-on-overflow
+        semantics, once the byte budget was full, every landing that hit
+        the parentless window was lost — cached nowhere, applied to no
+        label — and the card kept its upscaled-thumbnail placeholder
+        until a card-size change. The landing must therefore evict to
+        fit, so that the re-apply always finds it.
+
+        The decode is made synchronous (`_queue_card_decode` runs the
+        task inline, as in the initial-build regression) so it is
+        guaranteed to land inside the parentless window, and the budget
+        is shrunk to one decode's bytes so the landing must evict."""
+        monkeypatch.setattr(fdd, '_MAX_GROUPS_SHOWN', 1)
+
+        def populate(directory):
+            base0 = make_image(directory / 'base0.png', size=(1000, 750))
+            copy0 = make_duplicate(base0, directory / 'copy0.png')
+            base1 = make_image(directory / 'base1.png', size=(1000, 750))
+            copy1 = make_duplicate(base1, directory / 'copy1.png')
+            return base0, copy0, base1, copy1
+        model = load_images(populate)
+        _wait_for_thumbnails(model)
+        get_settings().setValue('duplicate_card_size', 400)
+        dialog = make_dialog(model)
+
+        original_queue = dialog._queue_card_decode
+
+        def queue_inline(image, size):
+            key = fdd._card_cache_key(image)
+            if key in dialog._card_decode_pending:
+                return
+            dialog._card_decode_pending.add(key)
+            task = fdd._CardPixmapTask(key, image.path, size,
+                                       dialog._card_decode_generation,
+                                       dialog._card_decode_tasks)
+            task.finished.connect(dialog._on_card_decode_finished)
+            task.run()  # inline: the decode lands inside the build
+
+        dialog._queue_card_decode = queue_inline
+        dialog.show()
+        _wait_for_scanner(dialog)
+
+        # The initial build showed the first group only; its cards carry
+        # the decoded pixmaps (the inline landing hit the cache, the
+        # re-apply after the swap hit the cache).
+        assert len(dialog._group_cards) == 1
+        first = _member_image(dialog._group_cards[0].cards[0][1])
+        first_key = fdd._card_cache_key(first)
+        assert dialog._card_pixmap_cache[first_key][0] == 400
+        first_label_key = dialog._group_cards[0] \
+            .card_thumbnail_labels[0].pixmap().cacheKey()
+        assert first_label_key != 0
+        # Shrink the budget to the first decode's own bytes: the next
+        # landing must evict it to fit.
+        budget = dialog._card_pixmap_cache_bytes
+        assert budget > 0
+        monkeypatch.setattr(fdd, '_CARD_PIXMAP_CACHE_MAX_BYTES', budget)
+
+        # The inline patch stays on for the append: the appended group's
+        # decode must land inside its (parentless) build window.
+        dialog.show_more_groups()
+        dialog._queue_card_decode = original_queue
+
+        assert len(dialog._group_cards) == 2
+        second = _member_image(dialog._group_cards[1].cards[0][1])
+        second_key = fdd._card_cache_key(second)
+        # The second landing (inside the parentless window) evicted the
+        # first to fit: the cache holds the second at the budget's limit.
+        assert list(dialog._card_pixmap_cache) == [second_key]
+        assert dialog._card_pixmap_cache_bytes <= budget
+        # The appended group's cards show the decoded pixmaps — the
+        # re-apply found the landing in the cache (under the old code
+        # the landing was dropped and these labels would still carry the
+        # upscaled-thumbnail placeholder).
+        cached = dialog._card_pixmap_cache[second_key][1]
+        for (_card, member), label in zip(dialog._group_cards[1].cards,
+                                          dialog._group_cards[1]
+                                          .card_thumbnail_labels):
+            assert fdd._card_cache_key(_member_image(member)) == second_key
+            label_pixmap = label.pixmap()
+            assert label_pixmap.cacheKey() != 0
+            assert label_pixmap.cacheKey() == cached.cacheKey()
+        # Evicting the first content did not touch its already-shown
+        # cards (their labels hold copies of the decoded pixmaps).
+        assert dialog._group_cards[0].card_thumbnail_labels[0] \
+            .pixmap().cacheKey() == first_label_key
+
+    def test_landing_evicts_oldest_entries_until_it_fits(self, make_dialog,
+                                                          load_images,
+                                                          monkeypatch):
+        """The byte budget is enforced at the landing by evicting the
+        oldest entries (a bounded FIFO window of the most recent
+        decodes): the byte total never exceeds the budget, entries are
+        evicted in land order, and the byte counter tracks the evictions
+        exactly. Hermetic: the landings are synthetic `QImage`s driven
+        straight into the slot (no file, no pool)."""
+        model, *_rest = _loaded_model(load_images)
+        dialog = make_dialog(model)  # never shown: no scan runs
+
+        probe = QImage(40, 30, QImage.Format.Format_RGB32)
+        entry_bytes = probe.bytesPerLine() * probe.height()
+        assert entry_bytes > 0
+        monkeypatch.setattr(fdd, '_CARD_PIXMAP_CACHE_MAX_BYTES',
+                            entry_bytes * 2)
+
+        def land(key):
+            image = QImage(40, 30, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.white)
+            dialog._on_card_decode_finished(
+                key, f'{key}.png', dialog._card_decode_generation, 400,
+                image)
+
+        land('a')
+        assert dialog._card_pixmap_cache_bytes == entry_bytes
+        land('b')
+        assert dialog._card_pixmap_cache_bytes == entry_bytes * 2
+        # The third does not fit: the oldest ('a') is evicted first, so
+        # the landing is cached and the total stays at the budget.
+        land('c')
+        assert list(dialog._card_pixmap_cache) == ['b', 'c']
+        assert dialog._card_pixmap_cache_bytes == entry_bytes * 2
+        # And again: 'b' goes, 'd' lands.
+        land('d')
+        assert list(dialog._card_pixmap_cache) == ['c', 'd']
+        assert dialog._card_pixmap_cache_bytes == entry_bytes * 2
+
+    def test_at_or_below_the_thumbnail_resolution_nothing_is_decoded(
+            self, make_dialog, load_images):
+        """A card size at or below the list thumbnail's resolution is a
+        smooth downscale of the already-decoded thumbnail: no file decode
+        is queued, no `_CardPixmapTask` runs, and none of the decode
+        machinery (pending set, task registry, pixmap cache, the landing
+        handler) is touched — the card-size feature costs nothing for
+        cards the thumbnail can already serve. The 1000x750 sources'
+        thumbnails are 200x150, so 150 is the boundary: 150 and below are
+        served from the thumbnail, 151 engages the decode path."""
+        def populate(directory):
+            base = make_image(directory / 'base.png', size=(1000, 750))
+            copy = make_duplicate(base, directory / 'copy.png')
+            return base, copy
+        model = load_images(populate)
+        _wait_for_thumbnails(model)
+        get_settings().setValue('duplicate_card_size', 150)
+        dialog = make_dialog(model)
+
+        queue_calls = []
+        land_calls = []
+        dialog._queue_card_decode = lambda image, size: queue_calls.append(
+            (image, size))
+        dialog._on_card_decode_finished = (
+            lambda *args: land_calls.append(args))
+
+        dialog.show()
+        _wait_for_scanner(dialog)
+
+        # 150 is exactly the thumbnails' minimum edge (200x150): served
+        # from the thumbnail — nothing was decoded, nothing landed, and
+        # the decode machinery is untouched.
+        assert queue_calls == []
+        assert land_calls == []
+        assert dialog._card_pixmap_cache == {}
+        assert dialog._card_decode_pending == set()
+        assert dialog._card_decode_tasks == set()
+        assert len(dialog._group_cards) == 1
+        for label in dialog._group_cards[0].card_thumbnail_labels:
+            assert label.size() == QSize(150, 150)
+            assert not label.pixmap().isNull()
+            assert label.pixmap().width() == 150
+            assert 112 <= label.pixmap().height() <= 113  # the 4:3 ratio
+
+        # Just above the boundary, the file decode path engages (the spy
+        # records it but queues nothing, so nothing lands).
+        dialog.card_size_slider.setValue(151)
+        _wait_for_card_size(dialog, 151)
+        assert len(queue_calls) >= 1
+        assert land_calls == []
 
 
 class TestDuplicatesAutoScan:

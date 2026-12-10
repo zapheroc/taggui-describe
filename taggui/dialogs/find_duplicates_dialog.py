@@ -115,10 +115,21 @@ _CARD_SIZE_DEFAULT = 140
 # (checked when a decode lands, not at queue time — the cache only grows
 # when decodes land, so a queue-time check cannot bound it) so a
 # pathological result set (hundreds of shown cards) cannot exhaust
-# memory. A decode that would overflow the budget is still shown on its
-# cards; it is simply not cached, so a rebuild at the same size
-# re-decodes it.
-_CARD_PIXMAP_CACHE_MAX_BYTES = 512 * 1024 * 1024
+# memory. When a landing does not fit, the *oldest* entries are evicted
+# until it does: the cache is a bounded window of the most recent decodes
+# in which *every* current-generation landing is cached. That invariant
+# is what lets `_reapply_decoded_card_pixmap` apply the decodes that land
+# while a group's box is still parentless (the build yields the event
+# loop before the boxes are inserted — a "Show next 100 groups" page is
+# built entirely before it is inserted); dropping the landing instead
+# (the old overflow behavior) lost exactly those, leaving the cards on
+# the upscaled-thumbnail placeholder until a card-size change. An evicted
+# entry's shown cards are unaffected (their labels hold the pixmap); a
+# rebuild at the same size re-decodes it. A card size at or below the
+# thumbnail's resolution never reaches this machinery at all: it is a
+# smooth downscale of the already-decoded thumbnail, no decode is queued
+# and no landing ever happens.
+_CARD_PIXMAP_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 # The debounce (ms) between the card size slider's `valueChanged` and the
 # re-size of the shown cards (a drag fires the signal per pixel).
 _CARD_SIZE_DEBOUNCE_MS = 100
@@ -1020,8 +1031,9 @@ class FindDuplicatesDialog(QDialog):
         # entry, see `_card_cache_key`): only the current card size's
         # entries are kept (a size change drops the rest) and their total
         # pixel bytes are bounded by `_CARD_PIXMAP_CACHE_MAX_BYTES`
-        # (enforced when a decode lands, see `_on_card_decode_finished`).
-        # GUI-thread-only.
+        # (a landing that would overflow evicts the oldest entries until
+        # it fits — every current-size landing is cached, see
+        # `_on_card_decode_finished`). GUI-thread-only.
         self._card_pixmap_cache: dict = {}
         # The sum of the cached pixmaps' pixel bytes (maintained at the
         # three places the cache changes: a decode lands, a size change
@@ -2806,13 +2818,30 @@ class FindDuplicatesDialog(QDialog):
         # count, and `toImage` would copy the pixels just to measure
         # them).
         pixmap_bytes = image.bytesPerLine() * image.height()
-        if self._card_pixmap_cache_bytes + pixmap_bytes \
-                <= _CARD_PIXMAP_CACHE_MAX_BYTES:
-            self._card_pixmap_cache[key] = (size, pixmap, pixmap_bytes)
-            self._card_pixmap_cache_bytes += pixmap_bytes
-        # else: the byte budget is full — the cards still show the
-        # pixmap below, it is just not cached (a rebuild at the same
-        # size re-decodes it).
+        # The byte budget is a hard bound: when the new pixmap does not
+        # fit, the oldest entries are evicted until it does (dicts keep
+        # insertion order, and a landing never re-inserts an existing
+        # key — an in-flight decode implies no cache entry, and a size
+        # change discards the superseded lands before they can land).
+        # Evicting — instead of the old drop-on-overflow — keeps the
+        # invariant that every current-generation landing is in the
+        # cache: a landing can happen while the group's box is still
+        # parentless (the build yields the event loop before the boxes
+        # are inserted), where `_update_shown_cards_pixmap` finds no
+        # label, so the post-insertion re-apply
+        # (`_reapply_decoded_card_pixmap`) is the only thing that can
+        # still show the pixmap. An evicted entry's shown cards are
+        # unaffected (their labels hold the pixmap); a rebuild at the
+        # same size re-decodes it.
+        while self._card_pixmap_cache \
+                and self._card_pixmap_cache_bytes + pixmap_bytes \
+                > _CARD_PIXMAP_CACHE_MAX_BYTES:
+            evicted_key = next(iter(self._card_pixmap_cache))
+            self._card_pixmap_cache_bytes -= self._card_pixmap_cache[
+                evicted_key][2]
+            del self._card_pixmap_cache[evicted_key]
+        self._card_pixmap_cache[key] = (size, pixmap, pixmap_bytes)
+        self._card_pixmap_cache_bytes += pixmap_bytes
         # The preview's instant placeholder for this image (the decoded
         # pixmap is a better stand-in than the list thumbnail).
         self._thumbnails[path] = pixmap

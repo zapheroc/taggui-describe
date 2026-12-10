@@ -868,11 +868,22 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   byte-identical copies share one decode and one cached pixmap; a
   landing refreshes *every* shown card of the content. The cache is
   bounded by a total pixel-byte budget
-  (`_CARD_PIXMAP_CACHE_MAX_BYTES`, checked when a decode **lands** — a
-  queue-time check cannot bound it, since the cache only grows when
-  decodes land): a decode that would overflow the budget is still shown
-  on its cards, just not cached (a rebuild at the same size re-decodes
-  it). The card
+  (`_CARD_PIXMAP_CACHE_MAX_BYTES` — 2 GiB, checked when a decode
+  **lands**, since the cache only grows when decodes land): a landing
+  that would overflow it evicts the *oldest* cached entries (the dict
+  keeps land order) until it fits, then caches it — **every
+  current-generation landing is cached**, which is the invariant the
+  re-apply above relies on (a landing that was dropped instead of
+  evicted would leave its card on the placeholder forever if it landed
+  inside the parentless build window, where `_reapply_decoded_card_pixmap`
+  finds nothing for it). An evicted entry's already-shown cards are
+  unaffected (their labels hold the pixmap); a rebuild at the same size
+  re-decodes it. The eviction loop terminates even if one pixmap
+  exceeded the whole budget. At 2 GiB the normal scenario (a full page
+  at card size 600 ≈ 1.3 GiB) fits without eviction; eviction is a
+  safety valve. Measured: one evicted entry ≈ 0.8 µs, and the
+  at-or-below-thumbnail-size path (no decode, no landing) is bit-for-bit
+  the old path — the machinery is unreachable there. The card
   row's height and the results container's height are updated as **deltas
   from the current height, never read from a layout's `sizeHint`**: Qt does
   not invalidate a layout's size-hint cache when a child is re-sized, so a
