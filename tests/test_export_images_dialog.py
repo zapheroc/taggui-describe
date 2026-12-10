@@ -8,7 +8,9 @@ tested in `test_image_export.py`, and the `trash_images` helper (recoverable
 delete + shared-caption safety) in `test_image_moves.py`. This file tests the
 dialog's wiring: the pre-move confirmation, the per-image "only after
 exported" guarantee, the in-place exclusion, the failed-export exclusion, the
-reload callback, and the reporting of a failed output-folder listing.
+reload callback, and the reporting of a failed output-folder listing. A
+successful export shows no popup (success is implied unless an image failed),
+and the Export button is the dialog's default control (not Browse).
 """
 import os
 from pathlib import Path
@@ -268,3 +270,66 @@ def test_export_listing_failure_is_reported_and_stops(
     assert 'denied' in criticals[0]
     assert not export_calls          # the export itself was never reached
     assert not output.exists()       # ... so the folder was not created
+
+
+def test_export_button_is_the_default_not_browse(
+        load_images, make_export_dialog):
+    def populate(directory):
+        make_image(directory / 'a.png')
+    model = load_images(populate)
+    dialog = make_export_dialog(model)
+    # Export (not Browse) is the default button: Enter exports instead of
+    # opening the folder picker.
+    assert dialog.export_button.isDefault()
+    assert not dialog.browse_button.autoDefault()
+
+
+def test_successful_copy_export_shows_no_popup(
+        load_images, make_export_dialog, confirm_yes, tmp_path):
+    def populate(directory):
+        make_image(directory / 'a.png')
+    model = load_images(populate)
+    dialog = make_export_dialog(model, lambda: None)
+    output = tmp_path / 'out'
+    _prepare(dialog, output)
+    # A plain copy (no move, no overrides) needs no confirmation, and a
+    # clean export shows no success summary.
+    dialog.export()
+    assert confirm_yes == []
+
+
+def test_successful_move_export_shows_no_success_summary(
+        load_images, trash_stub, make_export_dialog, confirm_yes, tmp_path):
+    def populate(directory):
+        make_image(directory / 'a.png')
+        make_image(directory / 'b.png')
+    model = load_images(populate)
+    dialog = make_export_dialog(model, lambda: None)
+    output = tmp_path / 'out'
+    _prepare(dialog, output)
+    dialog.move_images_check_box.setChecked(True)
+    dialog.export()
+    # Only the pre-move confirmation is shown; the success summary is
+    # suppressed (success is implied).
+    assert len(confirm_yes) == 1
+    assert 'will be moved' in confirm_yes[0].text()
+    # The export itself still ran: originals moved, copies written.
+    assert not (tmp_path / 'images' / 'a.png').exists()
+    assert (output / 'a.png').is_file()
+
+
+def test_failed_export_shows_the_summary(
+        load_images, make_export_dialog, confirm_yes, tmp_path):
+    def populate(directory):
+        make_image(directory / 'good.png')
+        make_image(directory / 'bad.png')
+    model = load_images(populate)
+    output = tmp_path / 'out'
+    output.mkdir()
+    (output / 'bad.png').mkdir()  # a directory blocks 'bad.png'
+    dialog = make_export_dialog(model, lambda: None)
+    _prepare(dialog, output)
+    # A failing export still reports the failure (a plain copy here, so the
+    # summary is the only box shown).
+    dialog.export()
+    assert any('failed to export' in (box.text() or '') for box in confirm_yes)

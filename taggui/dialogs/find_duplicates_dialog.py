@@ -53,10 +53,10 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QCoreApplication, QEvent,
-                            QModelIndex, QObject, QRunnable, Qt, QThreadPool,
-                            QTimer, Signal, Slot)
-from PySide6.QtGui import (QFont, QIcon, QKeySequence, QPainter,
-                           QPalette, QPen, QShortcut)
+                            QModelIndex, QObject, QRunnable, QSize, Qt,
+                            QThreadPool, QTimer, Signal, Slot)
+from PySide6.QtGui import (QFont, QIcon, QImageReader, QKeySequence,
+                           QPainter, QPalette, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                 QComboBox, QDialog, QFileDialog, QFrame,
                                 QGridLayout, QGroupBox, QHBoxLayout, QLabel,
@@ -97,21 +97,42 @@ _DESCRIPTIONS = {
         'then act on the others. Click a thumbnail to view it larger. '
         'Deleted images go to the Recycle Bin.'),
     MODE_NEAR_DUPPLICATES: (
-        'Finds images that look alike: their 256-bit perceptual hashes '
-        '(pHash) differ by at most the threshold below. In each group, the '
-        'representative is the image the group is built around; it is kept '
-        'by default. Check "Keep" for every image to keep (one or more — '
-        'clicking a card works too; uncheck them all to act on the whole '
-        'group) and act on the images that are not kept. Grouping is '
-        'non-transitive: '
-        'an image joins a group only if it is within the threshold of that '
-        'group\'s representative, so a chain of similar images is not '
-        'collapsed into one giant group. Click a thumbnail to view it '
-        'larger. Deleted images go to the Recycle Bin.'),
+        'Finds images that look alike. Groups images when their pHash differs '
+        'by at most the threshold below. In each group, the representative is '
+        'the image the group is built around; it is kept by default. '
+        'Acts unkept images. Click a thumbnail to expand the image.'),
 }
 
-# Thumbnail edge length (pixels) for the cards in a group.
-_THUMBNAIL_SIZE = 140
+# The card thumbnail edge length (pixels): the `duplicate_card_size`
+# setting's range and default (the default is the size the cards had
+# before the setting existed).
+_CARD_SIZE_MIN = 50
+_CARD_SIZE_MAX = 600
+_CARD_SIZE_DEFAULT = 140
+# The byte budget of the decoded-pixmap cache (`_card_pixmap_cache`): a
+# card size above the list thumbnail's resolution decodes the image from
+# the file, and the cache is bounded by the total pixel bytes it holds
+# (checked when a decode lands, not at queue time — the cache only grows
+# when decodes land, so a queue-time check cannot bound it) so a
+# pathological result set (hundreds of shown cards) cannot exhaust
+# memory. When a landing does not fit, the *oldest* entries are evicted
+# until it does: the cache is a bounded window of the most recent decodes
+# in which *every* current-generation landing is cached. That invariant
+# is what lets `_reapply_decoded_card_pixmap` apply the decodes that land
+# while a group's box is still parentless (the build yields the event
+# loop before the boxes are inserted — a "Show next 100 groups" page is
+# built entirely before it is inserted); dropping the landing instead
+# (the old overflow behavior) lost exactly those, leaving the cards on
+# the upscaled-thumbnail placeholder until a card-size change. An evicted
+# entry's shown cards are unaffected (their labels hold the pixmap); a
+# rebuild at the same size re-decodes it. A card size at or below the
+# thumbnail's resolution never reaches this machinery at all: it is a
+# smooth downscale of the already-decoded thumbnail, no decode is queued
+# and no landing ever happens.
+_CARD_PIXMAP_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+# The debounce (ms) between the card size slider's `valueChanged` and the
+# re-size of the shown cards (a drag fires the signal per pixel).
+_CARD_SIZE_DEBOUNCE_MS = 100
 # Rendering caps so a pathological result set (e.g. thousands of identical
 # training images merged into giant groups) can never freeze the UI or
 # exhaust memory. Groups are shown this many at a time ("Show next ...
@@ -431,6 +452,94 @@ class _DuplicateScanTask(QObject, QRunnable):
 # The registry of running exact-duplicate scan tasks (see
 # `_DuplicateScanTask`).
 _scan_registry: set = set()
+
+
+class _CardPixmapTask(QObject, QRunnable):
+    """Decodes one image from the file at a card size, off the UI thread.
+
+    The list thumbnail is decoded at `image_list_image_width` (a width,
+    aspect-ratio preserved), so a card size above the thumbnail's
+    resolution cannot be re-scaled from it without upscaling (blur): this
+    task decodes the full image at a size that fits the card instead, so
+    the card shows real detail. The decode goes through
+    `QImageReader.setScaledSize` (the same trick as the list thumbnails —
+    a fast scaled decode, not a full-size decode), with the Exif
+    orientation applied (`setAutoTransform`, like every other image read
+    path).
+
+    Follows the repo's background-work convention: `setAutoDelete(False)`
+    and a strong-reference `registry` set the task removes itself from
+    when it is done, so the thread pool can never reference a
+    garbage-collected task. The `generation` number lets the dialog
+    discard the result when a newer card size superseded it.
+
+    The `finished` signal carries (key, path, generation, size, image):
+    the cache key (the image's content hash — byte-identical copies
+    share one decode, see `_card_cache_key`), the decoded file's path,
+    the decoded image (a `QImage` — created in the worker thread,
+    converted to a `QPixmap` on the GUI thread) or None when the file
+    could not be read or decoded (the card then keeps its placeholder).
+    """
+
+    finished = Signal(str, str, int, int, object)
+
+    def __init__(self, key: str, image_path: Path, size: int,
+                 generation: int, registry: set):
+        QObject.__init__(self)
+        QRunnable.__init__(self)
+        self.key = key
+        self.image_path = image_path
+        self.size = size
+        self.generation = generation
+        self.registry = registry
+        # The thread pool must not delete the C++ object while Python may
+        # still reference it.
+        self.setAutoDelete(False)
+        registry.add(self)
+
+    def run(self):
+        try:
+            image = self._decode()
+        except Exception:
+            # An unreadable file (or any decode failure) must never
+            # surface: the card keeps its placeholder.
+            image = None
+        try:
+            self.finished.emit(self.key, str(self.image_path),
+                               self.generation, self.size, image)
+        except RuntimeError:
+            # The dialog was closed and destroyed while the decode was
+            # running; there is no one to notify.
+            pass
+        finally:
+            self.registry.discard(self)
+
+    def _decode(self):
+        reader = QImageReader(str(self.image_path))
+        reader.setAutoTransform(True)
+        stored_size = reader.size()
+        if stored_size.width() > 0 and stored_size.height() > 0:
+            # `QImageReader` scales the image to *exactly* the given size
+            # (without preserving the aspect ratio), so give it a target
+            # that already fits the card's box at the image's aspect ratio
+            # (a fast scaled decode instead of a full-size decode).
+            width = min(self.size,
+                        self.size * stored_size.width()
+                        // stored_size.height())
+            height = min(self.size,
+                         self.size * stored_size.height()
+                         // stored_size.width())
+            reader.setScaledSize(QSize(width, height))
+        image = reader.read()
+        if image.isNull():
+            return None
+        if image.width() > self.size or image.height() > self.size:
+            # An Exif orientation swap (or the integer-fit rounding) can
+            # leave the image outside the card's box: one small re-scale.
+            image = image.scaled(self.size, self.size,
+                                 Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+        return image
 
 
 def _resolution_key(member, stats: dict) -> tuple:
@@ -853,6 +962,17 @@ def _group_members(group) -> list:
     return group.members if isinstance(group, _SimilarGroup) else group
 
 
+def _card_cache_key(image: Image) -> str:
+    """The key of the decoded-pixmap cache (and the in-flight-decode set)
+    for `image`: the image's content hash, so byte-identical copies
+    (different paths, the same content — the duplicate groups) share one
+    decode and one cached pixmap instead of one each. A path is only a
+    fallback for an image whose content hash could not be resolved (both
+    scans exclude those from their results, so the fallback is defensive
+    only)."""
+    return image.content_hash or str(image.path)
+
+
 class FindDuplicatesDialog(QDialog):
     def __init__(self, parent, image_list_model: ImageListModel,
                  reload_callback, select_paths_callback=None):
@@ -905,6 +1025,37 @@ class FindDuplicatesDialog(QDialog):
         # Card thumbnails for the current results, reused as instant
         # placeholders in the preview.
         self._thumbnails: dict = {}
+        # The decoded full-image pixmaps the cards show above the list
+        # thumbnail's resolution (the image's content hash ->
+        # (size, QPixmap, pixel bytes) — byte-identical copies share one
+        # entry, see `_card_cache_key`): only the current card size's
+        # entries are kept (a size change drops the rest) and their total
+        # pixel bytes are bounded by `_CARD_PIXMAP_CACHE_MAX_BYTES`
+        # (a landing that would overflow evicts the oldest entries until
+        # it fits — every current-size landing is cached, see
+        # `_on_card_decode_finished`). GUI-thread-only.
+        self._card_pixmap_cache: dict = {}
+        # The sum of the cached pixmaps' pixel bytes (maintained at the
+        # three places the cache changes: a decode lands, a size change
+        # filters it, and the results are cleared).
+        self._card_pixmap_cache_bytes = 0
+        # The content keys with a `_CardPixmapTask` in flight (byte-
+        # identical copies share one decode; a size change supersedes the
+        # in-flight decodes, so the set is cleared when a new size is
+        # applied).
+        self._card_decode_pending: set = set()
+        # The generation the in-flight card decodes belong to (bumped by
+        # every applied size change; a superseded result is discarded).
+        self._card_decode_generation = 0
+        # The strong-reference registry of the running card decodes (the
+        # repo's background-work convention).
+        self._card_decode_tasks: set = set()
+        # Debounces the card size slider's `valueChanged` (a drag fires it
+        # per pixel) before the shown cards are re-sized.
+        self._card_size_timer = QTimer(self)
+        self._card_size_timer.setSingleShot(True)
+        self._card_size_timer.setInterval(_CARD_SIZE_DEBOUNCE_MS)
+        self._card_size_timer.timeout.connect(self._apply_card_size)
         # The current results: the groups (filtered by "Show ignored") and
         # the cards of the groups currently shown.
         self._groups: list = []
@@ -1064,6 +1215,33 @@ class FindDuplicatesDialog(QDialog):
         # grouping.
         self.show_ignored_check_box.toggled.connect(self._apply_grouping)
         scan_grid.addWidget(self.show_ignored_check_box, 1, 5)
+        # The card size (both modes: the cards look the same in both). A
+        # change re-sizes the shown cards in place (debounced) and is
+        # remembered; cards built later (a rescan, a regroup, a "+N more"
+        # expansion, a mode switch) pick the size up from the slider at
+        # build time.
+        self.card_size_label = QLabel('Image size:')
+        self.card_size_label.setToolTip(
+            'The edge length of the image thumbnails in the groups '
+            'below. A change applies to the groups currently shown and '
+            'is remembered for the next session.')
+        scan_grid.addWidget(self.card_size_label, 2, 0)
+        self.card_size_slider = FocusedScrollSettingsSlider(
+            key='duplicate_card_size', default=_CARD_SIZE_DEFAULT,
+            minimum=_CARD_SIZE_MIN, maximum=_CARD_SIZE_MAX)
+        self.card_size_slider.setToolTip(
+            'The size of the image thumbnails in the groups below. A '
+            'size above the image list\'s thumbnail width decodes the '
+            'image from the file, so the card shows more detail than the '
+            'list thumbnail. The change applies to the groups currently '
+            'shown and is remembered for the next session.')
+        self.card_size_slider.valueChanged.connect(
+            self._on_card_size_changed)
+        scan_grid.addWidget(self.card_size_slider, 2, 1)
+        self.card_size_value_label = QLabel()
+        self.card_size_value_label.setText(
+            str(self.card_size_slider.value()))
+        scan_grid.addWidget(self.card_size_value_label, 2, 2)
         layout.addLayout(scan_grid)
         self._update_scope_count_label()
 
@@ -1522,6 +1700,13 @@ class FindDuplicatesDialog(QDialog):
         self._scanned_paths = frozenset()
         self._pending_removed_paths = set()
         self._thumbnails = {}
+        # The cards are gone: the decoded pixmaps are dropped (the next
+        # rebuild re-resolves them) and any in-flight decodes are
+        # superseded (their result would have no card to land on).
+        self._card_decode_generation += 1
+        self._card_decode_pending.clear()
+        self._card_pixmap_cache = {}
+        self._card_pixmap_cache_bytes = 0
         # A fresh scan (or a mode switch, or the post-action reload) builds
         # new groups; the kept picks of the old ones no longer apply.
         self._kept_images.clear()
@@ -1571,25 +1756,152 @@ class FindDuplicatesDialog(QDialog):
         self.results_layout.addStretch()
         self._sync_results_container_size()
 
-    def _sync_results_container_size(self):
+    def _sync_results_container_size(self, height_delta: int = 0):
         """Resize the results container now, the way the scroll area would
         on the next event loop pass (viewport width, the layout's height).
-        The scroll area defers that resize, so without this the container
-        keeps its old height for one frame after boxes are added or
-        removed, and the area below the content is painted with the
-        container's background instead of the viewport's — one more
-        intermediate frame. The scroll area's own pass then computes the
-        same size and is a no-op."""
+        The scroll area (widget resizable) defers that resize, so without
+        this the container keeps its old height for one frame after boxes
+        are added or removed, and the area below the content is painted
+        with the container's background instead of the viewport's — one
+        more intermediate frame. The scroll area's own pass then computes
+        the same size and is a no-op.
+
+        With `height_delta` (the card-size path), the container's
+        `sizeHint` is stale for the same reason the card row's is (Qt does
+        not invalidate a layout's size-hint cache when a child is re-sized
+        — see `_apply_card_size`). The cached value is nonetheless the
+        content height *of the previous card size* (the cache is only
+        refreshed by a geometry pass, which has not happened yet), so the
+        new height is `sizeHint + height_delta`, clamped to the viewport's
+        floor the way the scroll area clamps it. A plain `resize` to that
+        value would not hold: the scroll area's next pass re-reads the
+        stale hint and reverts it (refreshing the cache only as a side
+        effect of the revert, so the correction lands two passes late).
+        The height is therefore *pinned* with a fixed size for one event
+        loop turn: the pin applies the geometry immediately (a violated
+        size constraint is enforced synchronously) and clamps the scroll
+        area's pass `setGeometry`, so no stale-hint pass can revert it.
+        The pin is released on the next turn (`_release_results_container_
+        pin`) — by then the queued resize has run the geometry pass that
+        refreshes the hint, and the scroll area's own `max(viewport,
+        hint)` math is correct again, including the viewport floor the
+        pin overrides. The width is unaffected by the card size."""
         viewport = self.results_scroll_area.viewport()
+        if height_delta:
+            hint = self.results_container.sizeHint()
+            height = max(viewport.height(),
+                         hint.height() + height_delta)
+            self.results_container.setFixedHeight(height)
+            self.results_container.resize(max(viewport.width(), hint.width()),
+                                          height)
+            QCoreApplication.sendPostedEvents()
+            # The context scopes the release to the container: if the
+            # dialog is closed before the next turn, the release is
+            # skipped along with it.
+            QTimer.singleShot(0, self.results_container,
+                              self._release_results_container_pin)
+            return
         hint = self.results_container.sizeHint()
         self.results_container.resize(max(viewport.width(), hint.width()),
                                       hint.height())
+
+    @Slot()
+    def _release_results_container_pin(self):
+        """Release the one-turn height pin set by
+        `_sync_results_container_size` (the card-size path). By the time
+        this runs (next event loop turn) the queued resize has run the
+        geometry pass, so the container's `sizeHint` is fresh again and
+        the scroll area can manage the height itself — including the
+        viewport floor, which a fixed height would override."""
+        self.results_container.setMinimumHeight(0)
+        # QWIDGETSIZE_MAX (the widget size limit, 2^24 - 1) — not exposed
+        # by PySide6.
+        self.results_container.setMaximumHeight(16777215)
 
     @Slot(int)
     def _on_threshold_changed(self, value: int):
         # The slider is inert until a "Scan" press (see `start_scan` and
         # `_apply_grouping`): this only updates the value label.
         self.threshold_value_label.setText(str(value))
+
+    @property
+    def card_size(self) -> int:
+        """The card thumbnail edge length (pixels) the shown cards use
+        (the slider's value, persisted in `duplicate_card_size`)."""
+        return self.card_size_slider.value()
+
+    @Slot(int)
+    def _on_card_size_changed(self, value: int):
+        # The value label updates immediately; the re-size of the shown
+        # cards is debounced (a drag fires `valueChanged` per pixel, and
+        # re-scaling hundreds of pixmaps per step would stutter).
+        self.card_size_value_label.setText(str(value))
+        self._card_size_timer.start()
+
+    def _apply_card_size(self):
+        """Re-size the currently shown cards to the slider's value (the
+        debounced counterpart of `_on_card_size_changed`).
+
+        Cards built later (a rescan, a "Show ignored" regroup, a "+N more"
+        expansion, a mode switch) pick the size up from `card_size` at
+        build time, so this only touches the cards that are on screen
+        now: the thumbnail labels and the "+N more" tile are re-sized,
+        each card's image is re-resolved against the new size (a smooth
+        downscale of the list thumbnail, or a decode of the file — see
+        `_resolve_card_pixmap`), and the card row's height is re-derived
+        as a delta from its current height — not from the row layout's
+        `sizeHint` (as `_populate` does at build time): Qt does not
+        invalidate a layout's size-hint cache when a child is re-sized —
+        only a geometry pass or the event loop does — so a `sizeHint`
+        read here would return the previous size's height, and the row
+        would land one apply behind. A fast drag is a single debounced
+        apply, so it would then stay short (the text below the thumbnails
+        clipped) until the next apply. The row's height is affine in the
+        card size with slope exactly 1 (the thumbnail is the only
+        size-dependent card child), and its fixed height always
+        corresponds to the labels' current size — true at build time
+        (a fresh layout) and preserved by each apply — so the delta is
+        exact and one apply always suffices.
+        """
+        size = self.card_size
+        # A new size supersedes the in-flight decodes (their generation
+        # no longer matches) and the other sizes' cached pixmaps (only
+        # the current size is kept).
+        self._card_decode_generation += 1
+        self._card_decode_pending.clear()
+        self._card_pixmap_cache = {
+            key: entry for key, entry in self._card_pixmap_cache.items()
+            if entry[0] == size}
+        self._card_pixmap_cache_bytes = sum(
+            entry[2] for entry in self._card_pixmap_cache.values())
+        height_delta = 0
+        for group_cards in self._group_cards:
+            labels = group_cards.card_thumbnail_labels
+            if not labels:
+                continue
+            # The size the row's height currently corresponds to: the
+            # labels were last re-sized to it, and `setFixedSize` sets
+            # the minimum width immediately, so it is reliable even
+            # before the next layout pass.
+            current = labels[0].minimumWidth()
+            if current == size:
+                continue
+            for (card, member), label in zip(group_cards.cards, labels):
+                label.setFixedSize(size, size)
+                self._resolve_card_pixmap(_member_image(member), label,
+                                          size)
+            if group_cards.more_tile is not None:
+                group_cards.more_tile.setFixedSize(size, size)
+            # The row's height gains the size's delta (the scrollbar and
+            # margin terms of the `_populate` formula are
+            # size-independent). The row was laid out before the slider
+            # could be moved (the cards are built on an event loop turn
+            # before any user input can reach the dialog), so its current
+            # height is the height that was correct for `current`.
+            group_cards.cards_scroll.setFixedHeight(
+                group_cards.cards_scroll.height() + (size - current))
+            height_delta += size - current
+        self._sync_results_container_size(height_delta)
 
     def _exact_group_key(self, group: list) -> str:
         """The persisted ignore key of an exact-duplicate group: all of its
@@ -1891,6 +2203,12 @@ class FindDuplicatesDialog(QDialog):
             # which changes the box's height — the scroll anchor restore
             # below must read the post-expansion positions.
             self._restore_keeper_selections()
+            # A file decode can land while the boxes are still parentless
+            # (their build yields the event loop): re-apply what already
+            # landed so the first paint after the swap shows the decoded
+            # pixmaps, not the placeholders the build set.
+            for group_cards in new_group_cards:
+                self._reapply_decoded_card_pixmap(group_cards)
             # Make the replacement boxes' final positions available now
             # (the scroll anchor restore below reads them; a no-op if the
             # forced Show events already activated the layout).
@@ -2179,10 +2497,15 @@ class FindDuplicatesDialog(QDialog):
 
     def _add_group_cards(self, groups: list):
         # Appending only (the "Show next 100 groups" button): nothing is
-        # removed, so every state along the way is a consistent one.
+        # removed, so every state along the way is a consistent one. The
+        # boxes are built parentless first (see `_show_groups`), so a
+        # file decode can land before a box is inserted — re-applying the
+        # cache right after the insertion keeps those cards from keeping
+        # their placeholders.
         for group_cards in self._build_group_cards(groups):
             self._group_cards.append(group_cards)
             self._insert_group_box(group_cards)
+            self._reapply_decoded_card_pixmap(group_cards)
         # Re-apply the "Keep" picks of the appended groups.
         self._restore_keeper_selections()
         self._sync_results_container_size()
@@ -2298,7 +2621,8 @@ class FindDuplicatesDialog(QDialog):
         return text, tip
 
     def _build_card(self, member, group_cards) -> tuple:
-        """Return (card, keep widget, relation label, info label).
+        """Return (card, keep widget, relation label, info label,
+        thumbnail label).
 
         The keep widget is the "Keep" radio (Duplicates mode, exclusive
         per group — exactly one image is kept) or the "Keep" check box
@@ -2314,8 +2638,12 @@ class FindDuplicatesDialog(QDialog):
         card_layout.setContentsMargins(6, 6, 6, 6)
         card_layout.setSpacing(4)
 
+        # The card size the card is built at (the slider's value: cards
+        # built later — a rescan, a regroup, a "+N more" expansion — pick
+        # it up here).
+        card_size = self.card_size
         thumbnail_label = _ClickableLabel()
-        thumbnail_label.setFixedSize(_THUMBNAIL_SIZE, _THUMBNAIL_SIZE)
+        thumbnail_label.setFixedSize(card_size, card_size)
         thumbnail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         thumbnail_label.setCursor(Qt.CursorShape.PointingHandCursor)
         # Clicking the thumbnail opens the preview instead of picking the
@@ -2360,7 +2688,7 @@ class FindDuplicatesDialog(QDialog):
         card.customContextMenuRequested.connect(
             lambda pos, m=member, gc=group_cards: self._show_card_menu(
                 m, gc, card.mapToGlobal(pos)))
-        return card, keep_widget, relation_label, info_label
+        return card, keep_widget, relation_label, info_label, thumbnail_label
 
     def _on_keep_card_clicked(self, group_cards, member, keep_widget,
                               shift: bool):
@@ -2394,26 +2722,177 @@ class FindDuplicatesDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _set_card_thumbnail(self, image: Image, label: QLabel):
-        """Show the list's thumbnail on the card (smoothly scaled down to
-        the card size) and remember it as the preview's instant placeholder.
-        The list thumbnails (default 200 px) are larger than the cards (140
-        px), so no separate decode is needed."""
+        """Show the image on the card at the current card size and
+        remember the pixmap as the preview's instant placeholder.
+
+        A size at or below the list thumbnail's resolution is a smooth
+        downscale of the already-decoded list thumbnail; a size above it
+        (or a thumbnail that is not loaded yet) decodes the image from
+        the file in the background (see `_resolve_card_pixmap`) — the
+        card shows more detail than the list thumbnail at that point."""
+        self._resolve_card_pixmap(image, label, self.card_size)
+
+    def _resolve_card_pixmap(self, image: Image, label: QLabel,
+                             size: int):
+        """Set `label`'s pixmap for `image` at the card edge length
+        `size`, and remember it in `_thumbnails` (the preview's instant
+        placeholder).
+
+        A size that fits within the list thumbnail's resolution on both
+        axes is a smooth downscale of the already-decoded thumbnail (the
+        thumbnail is a width-`image_list_image_width` decode, aspect-
+        ratio preserved, so it is sharp up to its resolution). A size
+        above it — or a thumbnail that is not loaded yet — shows the
+        best available placeholder (the upscaled thumbnail, or
+        'no preview') and decodes the full image at that size in the
+        background; the decode updates the label when it lands.
+        """
+        source = None
         icon = image.thumbnail
-        pixmap = None
-        if icon is not None:
-            sizes = icon.availableSizes()
-            if sizes:
-                pixmap = icon.pixmap(sizes[0])
-        if pixmap is not None and not pixmap.isNull():
-            pixmap = pixmap.scaled(
-                _THUMBNAIL_SIZE, _THUMBNAIL_SIZE,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation)
-            label.setPixmap(pixmap)
+        if icon is not None and icon.availableSizes():
+            source = icon.pixmap(icon.availableSizes()[0])
+        if source is not None and source.isNull():
+            source = None
+        cached = self._card_pixmap_cache.get(_card_cache_key(image))
+        if cached is not None and cached[0] == size \
+                and not cached[1].isNull():
+            pixmap = cached[1]
+        elif source is not None \
+                and min(source.width(), source.height()) >= size:
+            pixmap = source.scaled(size, size,
+                                   Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode
+                                   .SmoothTransformation)
         else:
             pixmap = None
-            label.setText('no preview')
+        if pixmap is None:
+            if source is not None:
+                # Upscaling the thumbnail would blur: it is the
+                # placeholder for the decode that follows.
+                label.setPixmap(source.scaled(
+                    size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+            else:
+                label.setPixmap(QPixmap())  # a null pixmap clears it
+                label.setText('no preview')
+            self._queue_card_decode(image, size)
+        else:
+            label.setText('')
+            label.setPixmap(pixmap)
         self._thumbnails[str(image.path)] = pixmap
+
+    def _queue_card_decode(self, image: Image, size: int):
+        """Queue a background decode of `image`'s content at the card
+        `size` (the in-flight contents are remembered, so the same
+        content is not decoded twice — byte-identical copies share one
+        decode — and a decode that fails simply leaves the placeholder).
+
+        There is no cap here: a queued task holds no pixels (the cache
+        is the only persistent memory, and it is bounded by
+        `_CARD_PIXMAP_CACHE_MAX_BYTES` when the decode lands)."""
+        key = _card_cache_key(image)
+        if key in self._card_decode_pending:
+            return
+        self._card_decode_pending.add(key)
+        task = _CardPixmapTask(key, image.path, size,
+                               self._card_decode_generation,
+                               self._card_decode_tasks)
+        task.finished.connect(self._on_card_decode_finished)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(str, str, int, int, object)
+    def _on_card_decode_finished(self, key: str, path: str, generation: int,
+                                 size: int, image: object):
+        self._card_decode_pending.discard(key)
+        if generation != self._card_decode_generation:
+            # A newer size change superseded this decode (its result is
+            # for another size): discard it.
+            return
+        if image is None or image.isNull():
+            # The file could not be read or decoded: the card keeps its
+            # placeholder.
+            return
+        pixmap = QPixmap.fromImage(image)
+        # The pixel bytes the pixmap holds (the decoded image's buffer:
+        # stride x height — this PySide6's `QPixmap` exposes no byte
+        # count, and `toImage` would copy the pixels just to measure
+        # them).
+        pixmap_bytes = image.bytesPerLine() * image.height()
+        # The byte budget is a hard bound: when the new pixmap does not
+        # fit, the oldest entries are evicted until it does (dicts keep
+        # insertion order, and a landing never re-inserts an existing
+        # key — an in-flight decode implies no cache entry, and a size
+        # change discards the superseded lands before they can land).
+        # Evicting — instead of the old drop-on-overflow — keeps the
+        # invariant that every current-generation landing is in the
+        # cache: a landing can happen while the group's box is still
+        # parentless (the build yields the event loop before the boxes
+        # are inserted), where `_update_shown_cards_pixmap` finds no
+        # label, so the post-insertion re-apply
+        # (`_reapply_decoded_card_pixmap`) is the only thing that can
+        # still show the pixmap. An evicted entry's shown cards are
+        # unaffected (their labels hold the pixmap); a rebuild at the
+        # same size re-decodes it.
+        while self._card_pixmap_cache \
+                and self._card_pixmap_cache_bytes + pixmap_bytes \
+                > _CARD_PIXMAP_CACHE_MAX_BYTES:
+            evicted_key = next(iter(self._card_pixmap_cache))
+            self._card_pixmap_cache_bytes -= self._card_pixmap_cache[
+                evicted_key][2]
+            del self._card_pixmap_cache[evicted_key]
+        self._card_pixmap_cache[key] = (size, pixmap, pixmap_bytes)
+        self._card_pixmap_cache_bytes += pixmap_bytes
+        # The preview's instant placeholder for this image (the decoded
+        # pixmap is a better stand-in than the list thumbnail).
+        self._thumbnails[path] = pixmap
+        self._update_shown_cards_pixmap(key, pixmap)
+
+    def _update_shown_cards_pixmap(self, key: str, pixmap):
+        """Set the pixmap on every shown card whose member shares the
+        content `key`: byte-identical copies share one decode (see
+        `_queue_card_decode`), so a landing must refresh all of their
+        labels — and each one's entry in `_thumbnails`, the preview's
+        instant placeholder for it."""
+        for group_cards in self._group_cards:
+            for (card, member), label in zip(group_cards.cards,
+                                             group_cards
+                                             .card_thumbnail_labels):
+                image = _member_image(member)
+                if _card_cache_key(image) != key:
+                    continue
+                label.setText('')
+                label.setPixmap(pixmap)
+                self._thumbnails[str(image.path)] = pixmap
+
+    def _reapply_decoded_card_pixmap(self, group_cards):
+        """Re-apply the landed file decodes to a just-inserted group's
+        cards.
+
+        A card's decode is queued while the card is built, and the build
+        runs while the group's box is still parentless (see
+        `_build_group_cards`: every box is built before the swap inserts
+        it, the event loop being yielded in between). A decode that
+        completes inside that window lands before any of the group's
+        cards is shown: `_update_shown_cards_pixmap` finds no label and
+        only the pixmap cache is set — the card would otherwise keep its
+        placeholder until a size change re-resolves it. Re-applying the
+        cache once the box is inserted closes the window (a decode that
+        lands later still takes the normal `_update_shown_cards_pixmap`
+        path)."""
+        size = self.card_size
+        for (card, member), label in zip(group_cards.cards,
+                                         group_cards
+                                         .card_thumbnail_labels):
+            image = _member_image(member)
+            cached = self._card_pixmap_cache.get(_card_cache_key(image))
+            if cached is not None and cached[0] == size \
+                    and not cached[1].isNull():
+                label.setText('')
+                label.setPixmap(cached[1])
+                # The decode landed before the card was shown, so
+                # `_thumbnails` (the preview's instant placeholder) still
+                # holds the placeholder state for it: refresh it too.
+                self._thumbnails[str(image.path)] = cached[1]
 
     def _show_preview(self, group_cards, member):
         """Open a large preview that can cycle through the group's images
@@ -2974,6 +3453,13 @@ class _GroupCards:
         self.card_labels: list = []
         # list of (_DuplicateCard, member) for the shown cards.
         self.cards: list = []
+        # list of the shown cards' thumbnail labels, in the order of
+        # `cards`: the card size slider re-sizes them in place (the
+        # dialog's `_apply_card_size`).
+        self.card_thumbnail_labels: list = []
+        # The group's "+N more" tile (None until the row is collapsed
+        # with hidden members): re-sized with the cards.
+        self.more_tile = None
         self.shown_count = 0
         # Whether the group is ignored (persisted, both modes): ignored
         # groups are shown in black and white (their card area disabled),
@@ -3137,6 +3623,8 @@ class _GroupCards:
         self.keep_widgets = []
         self.card_labels = []
         self.cards = []
+        self.card_thumbnail_labels = []
+        self.more_tile = None
 
         cards_widget = QWidget()
         cards_layout = QHBoxLayout(cards_widget)
@@ -3167,7 +3655,7 @@ class _GroupCards:
             self.dialog._record_group_kept(self.group, kept)
             self.dialog._kept_initialized.add(group_key)
         for position, member in enumerate(shown):
-            card, keep_widget, relation_label, info_label = \
+            card, keep_widget, relation_label, info_label, thumbnail_label = \
                 self.dialog._build_card(member, self)
             if isinstance(keep_widget, QRadioButton):
                 # The exclusive "Keep" radio (Duplicates mode); the check
@@ -3182,6 +3670,7 @@ class _GroupCards:
             self.keep_widgets.append((keep_widget, member))
             self.card_labels.append((relation_label, info_label, member))
             self.cards.append((card, member))
+            self.card_thumbnail_labels.append(thumbnail_label)
             cards_layout.addWidget(card)
             if self.expanded and position % 20 == 19:
                 QApplication.processEvents()
@@ -3189,7 +3678,8 @@ class _GroupCards:
         hidden = len(members) - len(shown)
         if hidden > 0:
             more_tile = _ClickableLabel(f'+{hidden} more\n\nClick to show')
-            more_tile.setFixedSize(_THUMBNAIL_SIZE, _THUMBNAIL_SIZE)
+            more_tile.setFixedSize(self.dialog.card_size,
+                                   self.dialog.card_size)
             more_tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
             more_tile.setFrameShape(QFrame.Shape.StyledPanel)
             more_tile.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3208,6 +3698,7 @@ class _GroupCards:
                 lambda: QTimer.singleShot(0, _expand_deferred))
             # In an ignored group the tile is rendered in black and white
             # by the disabled card area, like the cards.
+            self.more_tile = more_tile
             cards_layout.addWidget(more_tile)
         cards_layout.addStretch()
 

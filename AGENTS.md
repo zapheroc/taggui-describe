@@ -52,8 +52,8 @@ does not):
 
 There is **no** web backend, CI, or package manifest
 (`pyproject.toml`/`setup.py`) — it is a plain script-based app. There **is**
-an in-repo pytest suite (`tests/`, ~500 fast tests + a few `slow` ones,
-gated code coverage) — see "Tests".
+an in-repo pytest suite (`tests/`, ~675 tests, gated code coverage) —
+see "Tests".
 
 ## Running it
 
@@ -91,34 +91,38 @@ gated code coverage) — see "Tests".
 
 ## Tests
 
-There is an in-repo pytest suite (`tests/`, 24 test files, ~500 fast tests
-plus 3 `slow` end-to-end pHash-scan tests). It verifies existing behavior —
-it is a regression net, not a spec. The full design, the per-module tier
-plan, and the measured numbers live in `dev_local/testing_plan.md`
-(gitignored — present on some machines; read it if it exists).
+There is an in-repo pytest suite (`tests/`, 30 test files, ~675 tests,
+including 3 `slow` end-to-end pHash-scan tests). It verifies existing
+behavior — it is a regression net, not a spec. The full design, the
+per-module tier plan, and the measured numbers live in
+`dev_local/testing_plan.md` (gitignored — present on some machines; read it
+if it exists).
 
 - **Run it** (repo root, the venv with `requirements-dev.txt` installed):
 
   ```
-  venv-desktop/bin/python -m pytest            # fast default, gated coverage
-  venv-desktop/bin/python -m pytest -m ""      # everything incl. the slow tests
+  venv-desktop/bin/python -m pytest            # the full suite (the default), gated coverage
   venv-desktop/bin/python -m pytest --no-cov tests/test_x.py  # quick subset
   # (also for `--collect-only` or any no-test run: the coverage gate
   # fails when no tests execute)
   ```
 
-  The default run is **headless and dependency-free**: offscreen Qt, no
-  network, no GPU, no display, and none of `torch`/`transformers`/
-  `onnxruntime`/`llama_cpp` are imported (a tier-0 subprocess check asserts
-  this). It is **sequential by contract** — process-global QSettings paths,
-  module globals, and single-writer SQLite DBs make xdist unsound.
-- **Configuration**: `pytest.ini` (`addopts` = `-ra -m "not slow and not
-  heavy" --cov=taggui --cov-fail-under=68`, the `slow`/`heavy` markers) and
-  `.coveragerc` (`source = taggui` — a *directory*, because the app imports
-  as top-level modules — with the gate omitting `run_gui.py` and the
-  real-model backends that only run with a model loaded). The coverage gate
-  fails the run if the total drops below the floor; the floor is
-  baseline-1 and should be **raised** when a change adds tests.
+  The default run is the **full suite**: the 3 `slow` tests add only a
+  second or two, so deselecting them is not worth it (they keep their
+  `slow` marker — `-m "not slow"` skips them if you ever want to). The run
+  is **headless and dependency-free**: offscreen Qt, no network, no GPU,
+  no display, and none of `torch`/`transformers`/`onnxruntime`/
+  `llama_cpp` are imported (a tier-0 subprocess check asserts this). It is
+  **sequential by contract** — process-global QSettings paths, module
+  globals, and single-writer SQLite DBs make xdist unsound.
+- **Configuration**: `pytest.ini` (`addopts` = `-ra --cov=taggui
+  --cov-fail-under=70`, the `slow`/`heavy` markers — `slow` still tags the
+  pHash-scan tests, `heavy` is reserved and unused) and `.coveragerc`
+  (`source = taggui` — a *directory*, because the app imports as top-level
+  modules — with the gate omitting `run_gui.py` and the real-model backends
+  that only run with a model loaded). The coverage gate fails the run if
+  the total drops below the floor; the floor is baseline-1 and should be
+  **raised** when a change adds tests.
 - **Fixtures** (`tests/conftest.py`, `tests/helpers.py`):
   - `fresh_settings` (autouse): clears QSettings before each test; the INI
     itself lives in a session temp dir — the session fixture
@@ -582,7 +586,9 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   (the folder the "Move to folder..." picker opens at — the last folder
   duplicates were moved to, written by `_perform_move`; empty means the
   app's directory, and a remembered folder that no longer exists falls back
-  to it), `similarity_mode`
+  to it), `duplicate_card_size` (50–600, default 140 — the card
+  thumbnail's edge length; the "Card size" slider in the dialog, visible
+  in both modes), `similarity_mode`
   (`'Duplicates'` default), `similarity_phash_max_distance` (6),
   `similarity_match_mirrored` (False), `similarity_show_ignored` (True —
   whether ignored groups are shown in black and white or hidden entirely).
@@ -836,9 +842,74 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   member)` tuples are shared): in Near Duplicates mode a kept image shows
   "✓ Keeping — click to un-keep" and the button un-keeps it, in Duplicates
   mode the checked radio shows "✓ Keeping this image" (disabled). The card
-  thumbnails are the list thumbnails (already decoded)
-  smoothly scaled to 140 px — no separate decode thread. In Near Duplicates
-  mode the cards and the preview also carry the relation text per member
+  thumbnails are the list thumbnails (already decoded) smoothly scaled to
+  the "Card size" slider's value (50–600 px, persisted in
+  `duplicate_card_size`, default 140 — the historical size, visible in
+  both modes) when that size fits within the thumbnail's resolution
+  (~200 px wide); above it, the file is decoded at the card size in the
+  background instead (`_CardPixmapTask`, a fast scaled `QImageReader`
+  decode with the Exif orientation applied) and the card shows a
+  placeholder until the decode lands. The decode is queued *while the
+  card is built*, and the build runs while the group's box is still
+  parentless (`_build_group_cards` builds every box before the swap
+  inserts it, yielding the event loop in between) — a decode that lands
+  inside that window finds no shown card yet (`_update_shown_cards_pixmap`
+  only sets the pixmap cache), so the cache is re-applied to the cards
+  when the boxes are inserted (`_reapply_decoded_card_pixmap`, called
+  from `_show_groups` after the swap and from `_add_group_cards` after
+  each insertion): the first paint shows the decoded pixmaps, not the
+  placeholders, without any slider interaction. The slider re-sizes the
+  shown cards
+  in place (debounced ~100 ms), always re-scaling from the *original*
+  source. The decoded pixmaps are cached per **content hash** (the
+  image's `content_hash`, path only when it is unresolvable — both scans
+  exclude unhashed images, so the fallback is defensive) for the current
+  size only (a size change or a cleared result drops the stale ones), so
+  byte-identical copies share one decode and one cached pixmap; a
+  landing refreshes *every* shown card of the content. The cache is
+  bounded by a total pixel-byte budget
+  (`_CARD_PIXMAP_CACHE_MAX_BYTES` — 2 GiB, checked when a decode
+  **lands**, since the cache only grows when decodes land): a landing
+  that would overflow it evicts the *oldest* cached entries (the dict
+  keeps land order) until it fits, then caches it — **every
+  current-generation landing is cached**, which is the invariant the
+  re-apply above relies on (a landing that was dropped instead of
+  evicted would leave its card on the placeholder forever if it landed
+  inside the parentless build window, where `_reapply_decoded_card_pixmap`
+  finds nothing for it). An evicted entry's already-shown cards are
+  unaffected (their labels hold the pixmap); a rebuild at the same size
+  re-decodes it. The eviction loop terminates even if one pixmap
+  exceeded the whole budget. At 2 GiB the normal scenario (a full page
+  at card size 600 ≈ 1.3 GiB) fits without eviction; eviction is a
+  safety valve. Measured: one evicted entry ≈ 0.8 µs, and the
+  at-or-below-thumbnail-size path (no decode, no landing) is bit-for-bit
+  the old path — the machinery is unreachable there. The card
+  row's height and the results container's height are updated as **deltas
+  from the current height, never read from a layout's `sizeHint`**: Qt does
+  not invalidate a layout's size-hint cache when a child is re-sized, so a
+  `sizeHint` read right after re-sizing the labels returns the *previous*
+  size's height (the row lands short — the text below the thumbnails
+  clipped — until a next apply; a fast drag is exactly one debounced
+  apply, so it would stay broken). The row's height is affine in the card
+  size with slope 1 (the thumbnail is the only size-dependent card child,
+  and its fixed height always corresponds to the labels' current size —
+  true at build time, preserved by each apply), so the delta is exact and
+  one apply lands on the target. The container is harder: it is managed by
+  the widget-resizable `QScrollArea`, whose own layout pass re-reads the
+  same stale `sizeHint` and reverts a plain resize (the cache is refreshed
+  only as a side effect of a real geometry pass, so the correction lands
+  two passes late). The card-size apply therefore *pins* the container's
+  height with `setFixedHeight` (a violated size constraint is enforced
+  synchronously, and the scroll area's pass `setGeometry` is clamped to
+  the pinned value) and releases the pin on the next event loop turn (a
+  context-scoped `QTimer.singleShot(0, ...)`, skipped if the dialog dies
+  first) — by then the queued resize has refreshed the hint and the
+  scroll area's `max(viewport, hint)` math is correct again, including the
+  viewport floor a fixed height would override. The `height_delta=0`
+  add/remove path keeps the plain hint-based resize: widget add/remove
+  does invalidate the layout engine, so the hint is fresh there. In Near
+  Duplicates mode the cards and the preview also carry the relation text
+  per member
   (`'Representative'`, `'pHash difference: N / 256'`,
   `'mirrored: N / 256'`). If the group is still collapsed behind its
   "+N more" tile, the preview expands it first (the viewer pages through

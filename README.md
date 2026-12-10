@@ -109,11 +109,10 @@ From the app folder, with the virtual environment activated:
 
 ```bash
 pip install -r requirements-dev.txt  # once: the test dependencies
-python -m pytest                     # the fast suite (the default)
-python -m pytest -m ""               # all tests, including the slow scans
+python -m pytest                     # the full suite (the default)
 ```
 
-The fast suite reports code coverage on every run and fails if it drops
+The suite reports code coverage on every run and fails if it drops
 below the configured floor.
 To generate a browsable HTML coverage report:
 
