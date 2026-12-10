@@ -375,12 +375,33 @@ A tag is only included if its probability is greater than the threshold for
 its category.
 The defaults are the recommended settings from the model card.
 
-llama.cpp models (such as Gemma 4 31B) have their own set of generation
-parameters in the advanced settings: `Seed` (use `-1` for a random seed),
-`Maximum tokens`, `Temperature`, `Top-k`, `Top-p`, and `Repetition penalty`.
-
 Many of the other generation parameters are described in the
 [Hugging Face documentation](https://huggingface.co/docs/transformers/main/en/main_classes/text_generation#transformers.GenerationConfig).
+
+#### **Llama.cpp model settings**
+
+llama.cpp models (such as Gemma 4 31B and Qwen3.8 27B) have their own set of settings,
+on top of the common rows above.
+<details>
+<summary>
+llama.cpp model settings
+</summary>
+
+| Setting | What it does |
+| --- | --- |
+| `Enable thinking` | Lets the model think before writing the caption, which can improve the quality but is slower and uses more of the context. The model's reasoning is shown in the Auto-Captioner console and stripped from the saved caption automatically. |
+| `Reasoning effort` (Qwen 3.8 only) | How much the model thinks before writing the caption, while `Enable thinking` is on: `xhigh` (the default), `medium`, or `low`. |
+| `Seed` (advanced) | The seed for the random number generator: use `-1` for a random seed, or a fixed number to get the same caption for the same image and settings. |
+| `Maximum tokens` (advanced) | The maximum number of tokens the model may generate for a caption. |
+| `Temperature` (advanced) | How much the model varies its word choices: lower values are more deterministic, higher values more creative. |
+| `Top-k` (advanced) | Limits each step to the `k` most likely next tokens: lower values are safer, higher values allow rarer words. |
+| `Top-p` (advanced) | Limits each step to the set of most likely next tokens whose probabilities add up to `p` (for example, `0.95` allows the most likely 95% of the choices). |
+| `Repetition penalty` (advanced) | Discourages the model from reusing tokens it has already generated, to reduce repetition in the caption. |
+| `Context size` (advanced) | The model's context size in tokens (prompt + caption). Larger contexts use more memory for the key/value cache. The selected model's default is applied until you change it. |
+| `GPU layers` (advanced) | How many of the model's layers are moved to the GPU — a slider from `0` (the model stays on the CPU) up to the model's layer count, with `All` (every layer on the GPU, the default) at the top end. More layers on the GPU make generation faster. |
+| `KV cache type` (advanced) | The quantization of the model's key/value cache: `F16` uses the most memory, `Q4_0` the least, and `Q8_0` (the default) is the recommended balance of quality and memory. |
+
+</details>
 
 ## Advanced Image List Filtering
 

@@ -70,6 +70,11 @@ def test_models_list_imports_no_heavy_libraries(tmp_path):
                tmp_path)
 
 
+def test_llama_settings_imports_no_heavy_libraries(tmp_path):
+    # The settings form imports this at app startup for the llama rows.
+    _run_clean('import auto_captioning.llama_settings', tmp_path=tmp_path)
+
+
 def test_main_window_imports_no_heavy_libraries(tmp_path):
     # The launch path: main_window -> auto_captioner -> models_list.
     _run_clean('import widgets.main_window', tmp_path=tmp_path)

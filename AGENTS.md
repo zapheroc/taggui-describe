@@ -229,7 +229,13 @@ taggui/auto_captioning/transformers_captioning_model.py  Hugging Face backend
                                    generation, postprocessing)
 taggui/auto_captioning/llama_captioning_model.py       llama-cpp-python (GGUF)
                                    backend: chat handler, data-URI images,
-                                   generation params
+                                   generation params, thinking settings
+taggui/auto_captioning/llama_settings.py   The llama backend's load and
+                                   thinking settings as plain data (KV cache
+                                   type map, per-model defaults, `Llama`
+                                   kwargs / template-variable builders,
+                                   thinking-block splitting) — pure Python,
+                                   imported at app startup by the settings form
 taggui/auto_captioning/captioning_thread.py   QThread that drives a captioning run
                                    (per-image loop, caption position logic)
 taggui/auto_captioning/model_subprocess_manager.py  Spawns/reuses the worker
@@ -1275,6 +1281,14 @@ AutoCaptioningModel (ABC; auto_captioning_model.py)
   tag order). The rating/exclude name→index maps are precomputed in
   `__init__`/`load_model`. This was the "Fix 1" perf work — see
   "Performance notes".
+- **The llama models (Gemma4, Qwen38)**: `get_llama_kwargs()` and
+  `get_template_variables()` are instance methods on
+  `LlamaCaptioningModel` that build their values from the `llama_settings`
+  section of `caption_settings` via `auto_captioning/llama_settings.py` —
+  they are not per-model overrides anymore (per-model differences are the
+  `supports_reasoning_effort` / `thinking_end_token` class attributes and the
+  `get_setting_groups` override; see "llama.cpp model-load and thinking
+  settings").
 
 ### Lazy startup (per-captioner imports)
 
@@ -1286,6 +1300,11 @@ The heavy ML libraries are never imported at app startup:
   `get_setting_groups(model_id)` returns the group-set constants from
   `settings_group.py` **without importing any class** — it must mirror
   `get_model_class`'s dispatch exactly (same precedence).
+- The settings form also imports `auto_captioning/llama_settings.py` at
+  startup (the KV cache type names, the per-model defaults and the
+  reasoning-effort values for the llama rows): it is pure Python (no
+  `llama_cpp`), so it is safe there and is covered by the tier-0
+  import-isolation test.
 - `transformers_captioning_model.py` keeps `torch`/`numpy` at module top but
   defers `transformers` into the methods that use it, and resolves
   `transformers_model_class` lazily via
@@ -1319,7 +1338,10 @@ single canonical settings structure passed to model constructors and to
 `remove_tag_separators`, `bad_words`, `forced_words`, `seed`,
 `generation_parameters` (nested: `min_new_tokens`, `max_new_tokens`,
 `num_beams`, `length_penalty`, `do_sample`, `temperature`, `top_k`, `top_p`,
-`repetition_penalty`, `no_repeat_ngram_size`), `wd_tagger_settings` (nested:
+`repetition_penalty`, `no_repeat_ngram_size`), `llama_settings` (nested,
+llama.cpp models only — `n_ctx`, `n_gpu_layers`, `kv_cache_type`,
+`enable_thinking`, `reasoning_effort`; see "llama.cpp model-load and
+thinking settings" below) and `wd_tagger_settings` (nested:
 `show_probabilities`, `min_probability`, `max_tags`, `tags_to_exclude`).
 
 **If you add a key, update:** the form's `get_caption_settings()`, the
@@ -1337,6 +1359,88 @@ UI row with a `SettingGroup` if it should be user-visible.
   "Show Advanced Settings" button.
 - The `load_in_4_bit` row is additionally hidden unless device == GPU and
   bitsandbytes is importable (`BITSANDBYTES_AVAILABLE`).
+- The llama.cpp rows: `LLAMA_GROUPS` adds `N_CTX`, `GPU_LAYERS`,
+  `KV_CACHE_TYPE` (all advanced) and `ENABLE_THINKING` (basic);
+  `QWEN38_GROUPS = LLAMA_GROUPS | {REASONING_EFFORT}` (basic) is what
+  `Qwen38.get_setting_groups()` returns and what `models_list` dispatches
+  to for qwen ids — the Qwen 3.8 chat template takes a `reasoning_effort`
+  variable, the Gemma 4's does not. See "llama.cpp model-load and thinking
+  settings" below.
+
+### llama.cpp model-load and thinking settings
+
+The llama backend's settings live in the `llama_settings` section of
+`caption_settings` and in `auto_captioning/llama_settings.py` (pure Python
+— no `llama_cpp` import — so the settings form can use it at app startup,
+and the tier-0 import-isolation test covers it):
+
+- **KV cache quantization** (`kv_cache_type`): `KV_CACHE_TYPES` maps the
+  combo box names to `ggml_type` ints (`F16: 1, Q4_0: 2, Q5_1: 7,
+  Q8_0: 8` — the `type_k`/`type_v` arguments of `Llama.__init__`); the
+  default is `Q8_0`, and `flash_attn` is always on (the quantized types
+  require it).
+- **Per-model defaults** (`get_llama_defaults`, mirroring
+  `get_model_class`'s dispatch without importing a class): Gemma 4 →
+  `n_ctx` 4096 (8192 OOMs — its sliding-window layers fall back to a
+  full-size KV cache) and 60 layers; Qwen 3.8 → 8192 and 64 main layers
+  (the MTP/nextn layer is allocated separately by libllama); unknown ids
+  → the `DEFAULT_LLAMA_SETTINGS` `n_ctx` (4096) and no layer count (the
+  form then caps the GPU-layers row at `UNKNOWN_GPU_LAYERS_MAX`). The
+  context default is applied to the form *without persisting it* while
+  the QSettings key `llama_n_ctx` is absent (it follows the selected
+  model); a user-set value is persisted and kept across models. The
+  GPU-layers row is a **slider** (`GpuLayersSlider`, local to
+  `auto_captioner.py`) from 0 layers (the model stays on the CPU) up to
+  the selected model's layer count, with the **top position meaning
+  "All"** (−1 — every layer offloaded to the GPU, llama.cpp's
+  `n_gpu_layers` convention; the installed llama-cpp-python maps −1 to
+  `0x7FFFFFFF` internally). A value label beside the slider shows
+  "All" / the count (QSlider has no `specialValueText`). The *persisted*
+  value is the **setting** (−1 or a count) — **not the slider
+  position**: the top position's meaning changes with the model's layer
+  count, so persisting a raw position would silently change the value
+  when the model changes. A stored count above a new maximum is clamped
+  and the clamp persisted (like any other user change); the −1 "All"
+  value is never affected. `QSettings.value(key, type=int)` returns `0`
+  — not `None` — for a missing key in the installed PySide6, so "unset"
+  is detected with `contains()`.
+- **Thinking** (`enable_thinking`, off by default): passed to the GGUF
+  chat template as a Jinja variable. The template variables reach the
+  render through `LlamaVisionChatHandler.template_variables`
+  (`__call__` injects them with `kwargs.setdefault`). **They are updated
+  in place on the worker-reuse path** — `update_caption_settings`
+  replaces `self.processor.template_variables`, and `Llama` looks its
+  `chat_handler` up dynamically on every `create_chat_completion` (the
+  handler re-renders the template with its current variables per call) —
+  so `enable_thinking`/`reasoning_effort` are deliberately **not** in
+  `_config_signature`; `n_ctx`/`n_gpu_layers`/`kv_cache_type` are
+  `Llama` constructor arguments and **are**.
+- **Reasoning effort** (`reasoning_effort`, Qwen 3.8 only, only while
+  thinking is on — the template reads it in the thinking branch): the
+  values are `xhigh`/`medium`/`low` (the template raises on anything
+  else; `xhigh` is its default — **not** the OpenAI low/medium/high set).
+  `build_template_variables` passes it only when supported and thinking
+  is on, falling back to `xhigh` for an unknown value.
+- **Thinking-block splitting** (`split_thinking_block`): the model's
+  thinking block ends with a per-model token that the tokenizer renders
+  as literal text in the completion (`thinking_end_token` class
+  attribute: Qwen 3.8 `<|endthink|>`, Gemma 4 `<channel|>`).
+  `generate_caption` splits the completion at the token's *last*
+  occurrence: the thinking is the text before it, the caption the text
+  after it (both stripped). The per-image console output shows the
+  thinking (when there is any) followed by the caption, but only the
+  caption is saved. When nothing follows the token — the generation was
+  most likely cut off by the maximum token count — the caption is empty
+  and nothing is saved (an empty caption is a no-op for the tags and the
+  description); the console shows the thinking plus a note. When the
+  token is absent the whole text is kept as the caption (the model may
+  legitimately skip the block) and a note flags the ambiguity when
+  thinking was on (a generation cut off inside the block).
+- **Adding a llama model**: besides the usual recipe steps, give it an
+  entry in `llama_settings._GEMMA4_DEFAULTS`/`_QWEN38_DEFAULTS` style
+  (the per-model `n_ctx` + layer-count dict) and the dispatch in
+  `get_llama_defaults` (keep it in sync with `get_model_class`), and set
+  `thinking_end_token` if its template has a thinking block.
 
 ### Prompt handling
 
@@ -1474,8 +1578,11 @@ outrun the model.
      `postprocess_*` as needed (see `phi_3_vision.py` or `llava_next.py`).
    - For a llama.cpp GGUF model: subclass `LlamaCaptioningModel` and implement
      `get_model_repo_id()`, `get_model_file_name()`, `get_vision_file_name()`
-     (and `get_llama_kwargs()` / `get_template_variables()` if needed — see
-     `gemma_4.py` and `qwen_3_8.py`).
+     (see `gemma_4.py` and `qwen_3_8.py`). Set `thinking_end_token` if its
+     chat template has a thinking block, `supports_reasoning_effort` if it
+     takes a `reasoning_effort` variable, and add a branch to
+     `llama_settings.get_llama_defaults` with the model's `n_ctx` default and
+     layer count (kept in sync with the `models_list` dispatch).
 2. Import and register it in `models_list.py`: add the display id to `MODELS`
    and a branch in `get_model_class()` (mind the substring-match ordering).
 3. If it needs new settings rows, add a `SettingGroup` in
@@ -1619,7 +1726,11 @@ outrun the model.
   that keeps the model warm" in the auto-captioning section.
 - `ModelSubprocessManager._config_signature` is transformers-oriented (see the
   TODO in that file); e.g. switching llama model files with the same `model_id`
-  would incorrectly reuse the process.
+  would incorrectly reuse the process. It does include the llama.cpp
+  *model-load* settings (`llama_settings` `n_ctx`/`n_gpu_layers`/
+  `kv_cache_type` — `Llama` constructor arguments) but deliberately not the
+  thinking settings: those are chat-template variables the worker updates in
+  place on the reuse path (see "llama.cpp model-load and thinking settings").
 - Closing the Auto-Captioner dock (`closeEvent`) or quitting the app calls
   `model_manager.shutdown()`, killing the worker process — the model is not
   kept warm across dock close/open.

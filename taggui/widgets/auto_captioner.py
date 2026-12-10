@@ -11,15 +11,22 @@ from PySide6.QtGui import (QFontMetrics, QIcon, QMouseEvent, QPainter,
 from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFormLayout,
                                QFrame, QHBoxLayout, QLabel, QMessageBox,
                                QPlainTextEdit, QProgressBar, QScrollArea,
-                               QVBoxLayout, QWidget, QApplication, QPushButton)
+                               QSlider, QVBoxLayout, QWidget, QApplication,
+                               QPushButton)
 
 from auto_captioning.captioning_thread import CaptioningThread
+from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
+                                            KV_CACHE_TYPE_NAMES,
+                                            REASONING_EFFORTS,
+                                            UNKNOWN_GPU_LAYERS_MAX,
+                                            get_llama_defaults)
 from auto_captioning.model_subprocess_manager import ModelSubprocessManager
 from auto_captioning.models_list import MODELS, get_setting_groups
 from dialogs.caption_multiple_images_dialog import CaptionMultipleImagesDialog
 from models.image_list_model import ImageListModel
 from utils.big_widgets import TallPushButton
 from utils.enums import CaptionDevice, CaptionPosition
+from utils.focused_scroll_mixin import FocusedScrollMixin
 from utils.settings import DEFAULT_SETTINGS, get_settings, get_tag_separator
 from utils.settings_widgets import (FocusedScrollSettingsComboBox,
                                     FocusedScrollSettingsDoubleSpinBox,
@@ -136,6 +143,68 @@ class HorizontalLine(QFrame):
         self.setFrameShadow(QFrame.Shadow.Raised)
 
 
+class GpuLayersSlider(FocusedScrollMixin, QSlider):
+    """The GPU-layers row: a slider from 0 (the model stays on the CPU)
+    up to the selected model's layer count, with the top position meaning
+    "All" — the value −1, which offloads every layer to the GPU (llama.cpp's
+    `n_gpu_layers` convention).
+
+    The persisted value is the *setting* (−1 or a layer count), not the
+    slider position: the top position's meaning changes with the model's
+    layer count, so persisting a raw position would silently change the
+    value when the model changes.
+    """
+
+    def __init__(self, key: str, default: int, max_layers: int):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.key = key
+        self.settings = get_settings()
+        self.setRange(0, max_layers + 1)
+        self.setValue(self._to_slider_value(
+            self.settings.value(key, default, type=int), max_layers))
+        self.valueChanged.connect(
+            lambda value: self.settings.setValue(
+                key, self.setting_value()))
+
+    @staticmethod
+    def _to_slider_value(setting_value: int, max_layers: int) -> int:
+        # −1 means "All"; a count above the model's layer count is
+        # clamped to the count.
+        if setting_value == -1:
+            return max_layers + 1
+        return min(setting_value, max_layers)
+
+    def setting_value(self) -> int:
+        """The value the captioning model receives: −1 at the top
+        position ("All"), the layer count elsewhere."""
+        return -1 if self.value() == self.maximum() else self.value()
+
+    def set_max_layers(self, max_layers: int):
+        """Adapt the range to a new model's layer count, keeping the
+        persisted value. A count above the new maximum is clamped to it —
+        and the clamp persisted — like any other user change; the "All"
+        value is never affected."""
+        clamped = False
+        if (not self.settings.contains(self.key)
+                or self.settings.value(self.key, type=int) == -1):
+            # Unset (the default is "All") or "All": the top position of
+            # the new range. `contains` because `value(..., type=int)`
+            # returns 0 — not None — for a missing key.
+            slider_value = max_layers + 1
+        else:
+            stored = self.settings.value(self.key, type=int)
+            slider_value = min(stored, max_layers)
+            clamped = slider_value != stored
+        self.blockSignals(True)
+        try:
+            self.setRange(0, max_layers + 1)
+            self.setValue(slider_value)
+        finally:
+            self.blockSignals(False)
+        if clamped:
+            self.settings.setValue(self.key, slider_value)
+
+
 class LabelPosition(StrEnum):
     # Basic
     ABOVE = 'above'
@@ -172,6 +241,10 @@ class CaptionSettingsForm(QVBoxLayout):
         self.model_combo_box.setEditable(True)
         self.model_combo_box.addItems(self.get_local_model_paths())
         self.model_combo_box.addItems(MODELS)
+        self.model_combo_box.setToolTip(
+            'The captioning model to use. If you have a local directory '
+            'containing previously downloaded models, set it in '
+            'File -> Settings to include them in this list.')
         self._register(self.basic_settings_form,
                        self.model_combo_box, label='Model', group=None)
 
@@ -179,6 +252,9 @@ class CaptionSettingsForm(QVBoxLayout):
         self.caption_position_combo_box = FocusedScrollSettingsComboBox(
             key='caption_position')
         self.caption_position_combo_box.addItems(list(CaptionPosition))
+        self.caption_position_combo_box.setToolTip(
+            'Where the generated caption is placed: insert or overwrite '
+            'the description or the tags, or do not add it anywhere.')
         self._register(self.basic_settings_form,
                        self.caption_position_combo_box, label='Caption position', group=None)
 
@@ -188,7 +264,10 @@ class CaptionSettingsForm(QVBoxLayout):
         self.prompt_text_edit = SettingsPlainTextEdit(key='prompt')
         self.prompt_text_edit.setPlaceholderText(
             'Default prompt in use. Write a custom prompt here.')
-        self.prompt_text_edit.setToolTip("You can use {tags}, {name}, or {directory}/{folder} to inject data into the prompt.")
+        self.prompt_text_edit.setToolTip(
+            'Instructions given to the captioning model. You can use '
+            '{tags}, {name}, or {directory}/{folder} to insert '
+            'information about each image into the prompt.')
         self.prompt_resize_grip = PromptResizeGrip(self.prompt_text_edit,
                                                    self.settings)
         # The grip and the box share one container so the per-model row
@@ -204,6 +283,8 @@ class CaptionSettingsForm(QVBoxLayout):
         # Caption start.
         self.caption_start_line_edit = SettingsLineEdit(key='caption_start')
         self.caption_start_line_edit.setClearButtonEnabled(True)
+        self.caption_start_line_edit.setToolTip(
+            'Generated captions will start with this text.')
         self._register(self.basic_settings_form,
                        self.caption_start_line_edit,
                        SettingGroup.CAPTION_START)
@@ -211,22 +292,58 @@ class CaptionSettingsForm(QVBoxLayout):
         # Remove tag separators.
         self.remove_tag_separators_check_box = SettingsBigCheckBox(
             key='remove_tag_separators', default=True)
+        self.remove_tag_separators_check_box.setToolTip(
+            'If checked, tag separators (commas by default) will be '
+            'removed from the generated captions.')
         self._register(self.basic_settings_form,
                        self.remove_tag_separators_check_box,
                        SettingGroup.REMOVE_TAG_SEPARATORS, label_position=LabelPosition.BESIDE)
-        
+
+        # Thinking — the llama.cpp models only. The checkbox is a basic
+        # row (it controls the caption itself; the reasoning block is
+        # stripped from the caption before it is saved); the reasoning-
+        # effort row below it is shown for the Qwen 3.8 only, whose
+        # template takes an effort variable.
+        self.enable_thinking_check_box = SettingsBigCheckBox(
+            key='llama_enable_thinking', default=False)
+        self.enable_thinking_check_box.setToolTip(
+            'Let the model think before writing the caption. This can '
+            'improve the quality but uses more of the context and is '
+            'slower; the reasoning block is stripped from the saved '
+            'caption.')
+        self._register(self.basic_settings_form,
+                       self.enable_thinking_check_box,
+                       SettingGroup.ENABLE_THINKING,
+                       label_position=LabelPosition.BESIDE)
+
+        self.reasoning_effort_combo_box = FocusedScrollSettingsComboBox(
+            key='llama_reasoning_effort',
+            default=DEFAULT_LLAMA_SETTINGS['reasoning_effort'])
+        self.reasoning_effort_combo_box.addItems(REASONING_EFFORTS)
+        self.reasoning_effort_combo_box.setToolTip(
+            'How much the model thinks before writing the caption '
+            '(Qwen 3.8 only, with thinking enabled).')
+        self._register(self.basic_settings_form,
+                       self.reasoning_effort_combo_box,
+                       SettingGroup.REASONING_EFFORT)
+
         # Add seperator line
         self.basic_settings_form.addRow(HorizontalLine())
 
         # Device.
         self.device_combo_box = FocusedScrollSettingsComboBox(key='device')
         self.device_combo_box.addItems(list(CaptionDevice))
+        self.device_combo_box.setToolTip(
+            'Where the model runs: the GPU (if available) or the CPU. '
+            'GPU generation requires a compatible NVIDIA GPU.')
         self._register(self.basic_settings_form,
                        self.device_combo_box, SettingGroup.DEVICE)
 
         # Load in 4-bit — arrives as its own layout, so wrap it in a widget.
         self.load_in_4_bit_check_box = SettingsBigCheckBox(
             key='load_in_4_bit', default=True)
+        self.load_in_4_bit_check_box.setToolTip(
+            'Load the model in 4-bit, using less GPU memory.')
         self.load_in_4_bit_container = self._register(self.basic_settings_form,
                                                       self.load_in_4_bit_check_box, SettingGroup.LOAD_IN_4_BIT, label_position=LabelPosition.BESIDE)
 
@@ -237,6 +354,8 @@ class CaptionSettingsForm(QVBoxLayout):
         # advanced settings). The row order is unchanged for the WD Tagger.
         self.show_probabilities_check_box = SettingsBigCheckBox(
             key='show_probabilities', default=True)
+        self.show_probabilities_check_box.setToolTip(
+            "If checked, the console output shows each tag's probability.")
         self.show_probabilities_container = self._tagger_composite(
             [('Show probabilities', self.show_probabilities_check_box)],
             SettingGroup.TAGGER)
@@ -244,14 +363,21 @@ class CaptionSettingsForm(QVBoxLayout):
         self.min_probability_spin_box = FocusedScrollSettingsDoubleSpinBox(
             key='min_probability', default=0.4, minimum=0.01, maximum=1)
         self.min_probability_spin_box.setSingleStep(0.01)
+        self.min_probability_spin_box.setToolTip(
+            'A tag is only included if its probability is at least '
+            'this value.')
         self.min_probability_container = self._tagger_composite(
             [('Minimum probability', self.min_probability_spin_box)],
             SettingGroup.WD_TAGGER)
 
         self.max_tags_spin_box = FocusedScrollSettingsSpinBox(
             key='max_tags', default=100, minimum=1, maximum=999)
+        self.max_tags_spin_box.setToolTip(
+            'The maximum number of tags to generate for an image.')
         self.tags_to_exclude_text_edit = SettingsPlainTextEdit(
             key='tags_to_exclude')
+        self.tags_to_exclude_text_edit.setToolTip(
+            'Tags that should not be generated, separated by commas.')
         set_text_edit_height(self.tags_to_exclude_text_edit, 3)
         self.tags_to_exclude_container = self._position_label(
             'Tags to exclude', self.tags_to_exclude_text_edit,
@@ -300,11 +426,21 @@ class CaptionSettingsForm(QVBoxLayout):
 
         # Banned words
         self.bad_words_line_edit = SettingsLineEdit(key='bad_words')
+        self.bad_words_line_edit.setToolTip(
+            'Words or phrases that should not be present in the generated '
+            'captions, separated by commas. The words may still be '
+            'generated due to limitations related to tokenization.')
         self._register(self.advanced_settings_form,
                        self.bad_words_line_edit, SettingGroup.DISCOURAGED_WORDS, label_position=LabelPosition.ABOVE)
 
         # Forced words
         self.forced_words_line_edit = SettingsLineEdit(key='forced_words')
+        self.forced_words_line_edit.setToolTip(
+            'Words or phrases that should be present somewhere in the '
+            'generated captions, separated by commas. Use | to let the '
+            'model choose between alternatives (for example, '
+            'orange|white|black). It is not guaranteed that all of your '
+            'specifications will be met.')
         self._register(self.advanced_settings_form,
                        self.forced_words_line_edit, SettingGroup.FORCED_WORDS, label_position=LabelPosition.ABOVE)
 
@@ -314,6 +450,10 @@ class CaptionSettingsForm(QVBoxLayout):
         # Seed
         self.seed_spin_box = FocusedScrollSettingsSpinBox(
             key='seed', default=-1, minimum=-1, maximum=2147483647)
+        self.seed_spin_box.setToolTip(
+            'The seed of the random number generator: use -1 for a random '
+            'seed, or a fixed number to get the same caption for the same '
+            'image and settings.')
         self._register(self.advanced_settings_form,
                        self.seed_spin_box,
                        SettingGroup.SEED)
@@ -321,12 +461,18 @@ class CaptionSettingsForm(QVBoxLayout):
         # Min / max new tokens.
         self.min_new_tokens_spin_box = FocusedScrollSettingsSpinBox(
             key='min_new_tokens', default=1, minimum=1, maximum=4096)
+        self.min_new_tokens_spin_box.setToolTip(
+            'The minimum number of tokens the model should generate '
+            'for a caption.')
         self._register(self.advanced_settings_form,
                        self.min_new_tokens_spin_box,
                        SettingGroup.MIN_TOKENS)
 
         self.max_new_tokens_spin_box = FocusedScrollSettingsSpinBox(
             key='max_new_tokens', default=2048, minimum=1, maximum=4096)
+        self.max_new_tokens_spin_box.setToolTip(
+            'The maximum number of tokens the model may generate '
+            'for a caption.')
         self._register(self.advanced_settings_form,
                        self.max_new_tokens_spin_box,
                        SettingGroup.MAX_TOKENS)
@@ -334,6 +480,10 @@ class CaptionSettingsForm(QVBoxLayout):
         # Number of beams.
         self.num_beams_spin_box = FocusedScrollSettingsSpinBox(
             key='num_beams', default=1, minimum=1, maximum=100)
+        self.num_beams_spin_box.setToolTip(
+            'The number of beams for beam search: 1 is the fastest, higher '
+            'values are more thorough but slower. Only used while Use '
+            'sampling is off.')
         self._register(self.advanced_settings_form,
                        self.num_beams_spin_box,
                        SettingGroup.NUM_BEAMS)
@@ -342,6 +492,11 @@ class CaptionSettingsForm(QVBoxLayout):
         self.length_penalty_spin_box = FocusedScrollSettingsDoubleSpinBox(
             key='length_penalty', default=1, minimum=-5, maximum=5)
         self.length_penalty_spin_box.setSingleStep(0.1)
+        self.length_penalty_spin_box.setToolTip(
+            'Exponent applied to the length of the sequence when '
+            'computing its score: values above 1 favor shorter captions, '
+            'values below 1 favor longer ones. Only used while Use '
+            'sampling is off.')
         self._register(self.advanced_settings_form,
                        self.length_penalty_spin_box,
                        SettingGroup.LENGTH_PENALTY)
@@ -349,6 +504,10 @@ class CaptionSettingsForm(QVBoxLayout):
         # Sampling — shared by transformers and llama.
         self.use_sampling_check_box = SettingsBigCheckBox(
             key='do_sample', default=False)
+        self.use_sampling_check_box.setToolTip(
+            'Use sampling instead of beam search: when checked, '
+            'Temperature, Top-k and Top-p control the generation; when '
+            'unchecked, beam search (Number of beams) is used.')
         self._register(self.advanced_settings_form,
                        self.use_sampling_check_box,
                        SettingGroup.USE_SAMPLING)
@@ -356,12 +515,18 @@ class CaptionSettingsForm(QVBoxLayout):
         self.temperature_spin_box = FocusedScrollSettingsDoubleSpinBox(
             key='temperature', default=1, minimum=0.01, maximum=2)
         self.temperature_spin_box.setSingleStep(0.01)
+        self.temperature_spin_box.setToolTip(
+            'How much the model varies its word choices: lower values '
+            'are more deterministic, higher values more creative.')
         self._register(self.advanced_settings_form,
                        self.temperature_spin_box,
                        SettingGroup.TEMPERATURE)
 
         self.top_k_spin_box = FocusedScrollSettingsSpinBox(
             key='top_k', default=64, minimum=0, maximum=200)
+        self.top_k_spin_box.setToolTip(
+            'Limits each step to the k most likely next tokens: lower '
+            'values are safer, higher values allow rarer words.')
         self._register(self.advanced_settings_form,
                        self.top_k_spin_box,
                        SettingGroup.TOP_K)
@@ -369,6 +534,10 @@ class CaptionSettingsForm(QVBoxLayout):
         self.top_p_spin_box = FocusedScrollSettingsDoubleSpinBox(
             key='top_p', default=0.95, minimum=0, maximum=1)
         self.top_p_spin_box.setSingleStep(0.01)
+        self.top_p_spin_box.setToolTip(
+            'Limits each step to the set of most likely next tokens '
+            'whose probabilities add up to p (for example, 0.95 allows '
+            'the most likely 95% of the choices).')
         self._register(self.advanced_settings_form,
                        self.top_p_spin_box,
                        SettingGroup.TOP_P)
@@ -377,6 +546,9 @@ class CaptionSettingsForm(QVBoxLayout):
         self.repetition_penalty_spin_box = FocusedScrollSettingsDoubleSpinBox(
             key='repetition_penalty', default=1, minimum=1, maximum=2)
         self.repetition_penalty_spin_box.setSingleStep(0.01)
+        self.repetition_penalty_spin_box.setToolTip(
+            'Discourages the model from reusing tokens it has already '
+            'generated, to reduce repetition in the caption.')
         self._register(self.advanced_settings_form,
                        self.repetition_penalty_spin_box,
                        SettingGroup.REPETITION_PENALTY)
@@ -384,9 +556,68 @@ class CaptionSettingsForm(QVBoxLayout):
         # No-repeat n-gram size.
         self.no_repeat_ngram_size_spin_box = FocusedScrollSettingsSpinBox(
             key='no_repeat_ngram_size', default=3, minimum=0, maximum=100)
+        self.no_repeat_ngram_size_spin_box.setToolTip(
+            'Prevents sequences of n consecutive tokens from being '
+            'repeated in the caption (0 or 1 disables it).')
         self._register(self.advanced_settings_form,
                        self.no_repeat_ngram_size_spin_box,
                        SettingGroup.NO_REPEAT_NGRAM)
+
+        # llama.cpp model-load settings — the llama models only. Changing
+        # any of them starts a fresh worker process (they are `Llama`
+        # constructor arguments, see `_config_signature`).
+        self.n_ctx_spin_box = FocusedScrollSettingsSpinBox(
+            key='llama_n_ctx',
+            default=DEFAULT_LLAMA_SETTINGS['n_ctx'], minimum=512,
+            maximum=262144)
+        self.n_ctx_spin_box.setSingleStep(512)
+        self.n_ctx_spin_box.setToolTip(
+            'The model\'s context size in tokens (prompt + caption). '
+            'Larger contexts use more memory for the KV cache. The '
+            'selected model\'s default is applied until you change '
+            'this.')
+        self._register(self.advanced_settings_form,
+                       self.n_ctx_spin_box, SettingGroup.N_CTX)
+
+        # The slider's top position is "All" (−1: every layer offloaded
+        # to the GPU); the other positions are layer counts, 0 keeping the
+        # model on the CPU. The value label shows the current value —
+        # QSlider has no `specialValueText` of its own.
+        self.gpu_layers_slider = GpuLayersSlider(
+            key='llama_n_gpu_layers',
+            default=DEFAULT_LLAMA_SETTINGS['n_gpu_layers'],
+            max_layers=UNKNOWN_GPU_LAYERS_MAX)
+        self.gpu_layers_slider.setToolTip(
+            'How many of the model\'s layers are moved to the GPU. '
+            '"All" offloads every layer; 0 keeps the model on the CPU. '
+            'The maximum is the selected model\'s layer count.')
+        self.gpu_layers_value_label = QLabel()
+        # Wraps like every other label in the form (it is short text, so
+        # it never actually reflows — see `test_captioner_form_labels_word_wrap`).
+        self.gpu_layers_value_label.setWordWrap(True)
+        self._sync_gpu_layers_label()
+        self.gpu_layers_slider.valueChanged.connect(
+            lambda _value: self._sync_gpu_layers_label())
+        gpu_layers_layout = QHBoxLayout()
+        gpu_layers_layout.setContentsMargins(0, 0, 0, 0)
+        gpu_layers_layout.addWidget(self.gpu_layers_slider)
+        gpu_layers_layout.addWidget(self.gpu_layers_value_label)
+        self.gpu_layers_container = QWidget()
+        self.gpu_layers_container.setLayout(gpu_layers_layout)
+        self._register(self.advanced_settings_form,
+                       self.gpu_layers_container, SettingGroup.GPU_LAYERS)
+
+        self.kv_cache_type_combo_box = FocusedScrollSettingsComboBox(
+            key='llama_kv_cache_type',
+            default=DEFAULT_LLAMA_SETTINGS['kv_cache_type'])
+        self.kv_cache_type_combo_box.addItems(KV_CACHE_TYPE_NAMES)
+        self.kv_cache_type_combo_box.setToolTip(
+            'The quantization of the key/value cache. Q8_0 is the '
+            'recommended balance of quality and memory; F16 uses the '
+            'most memory, Q4_0 the least.')
+        self._register(self.advanced_settings_form,
+                       self.kv_cache_type_combo_box,
+                       SettingGroup.KV_CACHE_TYPE)
 
         # Add seperator line
         self._register(self.advanced_settings_form, HorizontalLine(),
@@ -395,6 +626,9 @@ class CaptionSettingsForm(QVBoxLayout):
         # GPU index.
         self.gpu_index_spin_box = FocusedScrollSettingsSpinBox(
             key='gpu_index', default=0, minimum=0, maximum=100)
+        self.gpu_index_spin_box.setToolTip(
+            'The index of the GPU to use (0 is the first). Only used '
+            'when the device is the GPU.')
         self._register(self.advanced_settings_form,
                        self.gpu_index_spin_box, SettingGroup.GPU_INDEX)
 
@@ -415,6 +649,10 @@ class CaptionSettingsForm(QVBoxLayout):
                 key=f'pixai_threshold_{category}', default=default,
                 minimum=0.0, maximum=1)
             spin_box.setSingleStep(0.01)
+            spin_box.setToolTip(
+                f'A {category} tag is only included if its probability is '
+                f'greater than this threshold. The default is the '
+                f'recommended setting from the model card.')
             self._register(self.advanced_settings_form, spin_box,
                            SettingGroup.PIXAI_TAGGER,
                            label=f'PixAI {category} threshold')
@@ -431,9 +669,12 @@ class CaptionSettingsForm(QVBoxLayout):
             self.set_load_in_4_bit_visibility)
         self.model_combo_box.currentTextChanged.connect(
             self.show_settings_for_model)
+        self.enable_thinking_check_box.stateChanged.connect(
+            lambda _state: self._sync_reasoning_effort_enabled())
 
         # Initial state: advanced collapsed, correct groups for current model.
         self.show_settings_for_model(self.model_combo_box.currentText())
+        self._sync_reasoning_effort_enabled()
 
     @staticmethod
     def _form_label(label_text: str) -> QLabel:
@@ -589,8 +830,54 @@ class CaptionSettingsForm(QVBoxLayout):
             visible = (not group) or group in active_groups
             form.setRowVisible(field, visible)
 
+        # The llama rows' per-model defaults and bounds.
+        if SettingGroup.ENABLE_THINKING in active_groups:
+            self._update_llama_rows(model_id)
+
         # bitsandbytes / device override for the load-in-4-bit row.
         self.set_load_in_4_bit_visibility(self.device_combo_box.currentText())
+
+    def _update_llama_rows(self, model_id: str):
+        """Apply the selected llama model's per-model defaults and bounds.
+
+        The context-size default differs per model (the Gemma 4's
+        sliding-window layers need a smaller context to fit), so while
+        the user has never set the value (the QSettings key is absent)
+        the row follows the selected model's default *without*
+        persisting it; once the user sets a value it is persisted and
+        kept, like every other row. The GPU-layers maximum is the
+        selected model's layer count (a value above it is clamped — and
+        the clamp persisted — like any other user change; the −1 "All"
+        value is never affected).
+        """
+        defaults = get_llama_defaults(model_id)
+        if not self.settings.contains(self.n_ctx_spin_box.key):
+            self.n_ctx_spin_box.blockSignals(True)
+            try:
+                self.n_ctx_spin_box.setValue(defaults['n_ctx'])
+            finally:
+                self.n_ctx_spin_box.blockSignals(False)
+        layers_max = (defaults['gpu_layers_max']
+                      or UNKNOWN_GPU_LAYERS_MAX)
+        self.gpu_layers_slider.set_max_layers(layers_max)
+        # The range/value change above is signal-blocked (it must not
+        # persist), so refresh the label here.
+        self._sync_gpu_layers_label()
+
+    def _sync_gpu_layers_label(self):
+        # The slider's top position is "All"; the other positions are
+        # layer counts.
+        self.gpu_layers_value_label.setText(
+            'All' if self.gpu_layers_slider.value()
+            == self.gpu_layers_slider.maximum()
+            else str(self.gpu_layers_slider.value()))
+
+    def _sync_reasoning_effort_enabled(self):
+        # The reasoning-effort row is only meaningful while thinking is
+        # on (the template reads the effort variable in the thinking
+        # branch only), so the row's widget follows the checkbox.
+        self.reasoning_effort_combo_box.setEnabled(
+            self.enable_thinking_check_box.isChecked())
 
     @Slot(str)
     def set_load_in_4_bit_visibility(self, device: str):
@@ -644,6 +931,15 @@ class CaptionSettingsForm(QVBoxLayout):
                 'repetition_penalty': self.repetition_penalty_spin_box.value(),
                 'no_repeat_ngram_size':
                     self.no_repeat_ngram_size_spin_box.value()
+            },
+            'llama_settings': {
+                'n_ctx': self.n_ctx_spin_box.value(),
+                'n_gpu_layers': self.gpu_layers_slider.setting_value(),
+                'kv_cache_type': self.kv_cache_type_combo_box.currentText(),
+                'enable_thinking':
+                    self.enable_thinking_check_box.isChecked(),
+                'reasoning_effort':
+                    self.reasoning_effort_combo_box.currentText()
             },
             'wd_tagger_settings': {
                 'show_probabilities':
