@@ -1155,6 +1155,51 @@ class TestCardSize:
         assert list(dialog._card_pixmap_cache) == ['c', 'd']
         assert dialog._card_pixmap_cache_bytes == entry_bytes * 2
 
+    def test_stale_landing_keeps_the_replacement_decode_pending(
+            self, make_dialog, load_images, monkeypatch):
+        """Regression: a superseded decode's landing must not drop the
+        pending entry of the replacement decode that the superseding
+        size change queued for the same content (the pending set is
+        keyed by content only). Dropping it let a same-generation
+        rebuild queue a second decode of the content, whose landing
+        re-inserted the pixmap and counted its bytes twice. Hermetic:
+        the landings are synthetic `QImage`s driven straight into the
+        slot (no file, no pool)."""
+        model, *_rest = _loaded_model(load_images)
+        dialog = make_dialog(model)  # never shown: no scan runs
+
+        probe = QImage(40, 30, QImage.Format.Format_RGB32)
+        probe.fill(Qt.GlobalColor.white)
+        entry_bytes = probe.bytesPerLine() * probe.height()
+        monkeypatch.setattr(fdd, '_CARD_PIXMAP_CACHE_MAX_BYTES',
+                            entry_bytes * 10)
+
+        key = 'the-content'
+        # A decode of `key` is in flight at the current generation...
+        dialog._card_decode_pending.add(key)
+        # ...when a size change supersedes it: the generation bumps,
+        # the pending set is cleared, and a replacement decode of the
+        # same content is queued (the sequence `_apply_card_size`
+        # runs).
+        stale_generation = dialog._card_decode_generation
+        dialog._card_decode_generation += 1
+        dialog._card_decode_pending.clear()
+        dialog._card_decode_pending.add(key)
+        # The superseded decode's landing arrives: its pixels are
+        # discarded, but the replacement's pending entry must survive
+        # it (a rebuild may now queue nothing, but may not queue a
+        # second decode)...
+        dialog._on_card_decode_finished(
+            key, f'{key}.png', stale_generation, 400, probe)
+        assert key in dialog._card_decode_pending
+        assert dialog._card_pixmap_cache == {}
+        # ...and the replacement's landing is the content's only
+        # landing: the bytes are counted exactly once.
+        dialog._on_card_decode_finished(
+            key, f'{key}.png', dialog._card_decode_generation, 400, probe)
+        assert dialog._card_pixmap_cache_bytes == entry_bytes
+        assert dialog._card_decode_pending == set()
+
     def test_at_or_below_the_thumbnail_resolution_nothing_is_decoded(
             self, make_dialog, load_images):
         """A card size at or below the list thumbnail's resolution is a
