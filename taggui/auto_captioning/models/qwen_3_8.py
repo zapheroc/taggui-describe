@@ -13,7 +13,7 @@ class Qwen38(LlamaCaptioningModel):
     # caption; the token that closes the block is rendered as literal
     # text in the completion, so `generate_caption` keeps only the text
     # after its last occurrence.
-    thinking_end_token = '<|endthink|>'
+    thinking_end_token = '</think>'
 
     @classmethod
     def get_setting_groups(cls) -> set[SettingGroup]:

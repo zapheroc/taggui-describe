@@ -17,7 +17,7 @@ from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
 # The thinking-block end tokens as rendered in the completions. Built
 # from parts so this file never contains the raw markers (they collide
 # with markup that the tooling around this repo processes).
-QWEN_END_TOKEN = '<' + '|' + 'endthink' + '|' + '>'
+QWEN_END_TOKEN = '<' + '/think' + '>'
 GEMMA_END_TOKEN = '<channel|>'
 
 

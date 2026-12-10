@@ -1424,7 +1424,10 @@ and the tier-0 import-isolation test covers it):
 - **Thinking-block splitting** (`split_thinking_block`): the model's
   thinking block ends with a per-model token that the tokenizer renders
   as literal text in the completion (`thinking_end_token` class
-  attribute: Qwen 3.8 `<|endthink|>`, Gemma 4 `<channel|>`).
+  attribute: Qwen 3.8 `</think>`, Gemma 4 `<|channel|>`).
+  Qwen 3.8's block start tag (<think>, tokenizer ID
+  248068) is emitted by the chat template into the prompt, so
+  the completion contains only the end tag (ID 248069).
   `generate_caption` splits the completion at the token's *last*
   occurrence: the thinking is the text before it, the caption the text
   after it (both stripped). The per-image console output shows the
