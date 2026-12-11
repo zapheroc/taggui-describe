@@ -3,8 +3,8 @@ import importlib.util
 from pathlib import Path
 from enum import StrEnum
 
-from PySide6.QtCore import (QModelIndex, QObject, QRunnable, QSettings,
-                            QSize, Qt, QThreadPool, Signal, Slot)
+from PySide6.QtCore import (QObject, QRunnable, QSettings, QSize, Qt,
+                            QThreadPool, Signal, Slot)
 from PySide6.QtGui import (QFontMetrics, QIcon, QMouseEvent, QPainter,
                            QPainterPath, QPalette, QPaintEvent, QPen,
                            QPixmap, QTextCursor)

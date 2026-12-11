@@ -86,17 +86,14 @@ class AllTagsList(QListView):
             return
         tags = [pair[0] for pair in selected_pairs]
         tags_count = sum(pair[1] for pair in selected_pairs)
-        # The count is how many images use the selected tags (the
-        # per-image counts), so it names the images, not the instances.
-        question = 'Delete '
+        question = (f'Delete {tags_count} {pluralize("instance", tags_count)} '
+                    f'of ')
         if len(tags) < 10:
             quoted_tags = [f'"{tag}"' for tag in tags]
             question += (f'{pluralize("tag", len(tags))} '
-                         f'{list_with_and(quoted_tags)} ')
+                         f'{list_with_and(quoted_tags)}?')
         else:
-            question += f'{len(tags)} tags '
-        question += (f'from {tags_count} '
-                     f'{pluralize("image", tags_count)}?')
+            question += f'{len(tags)} tags?'
         reply = get_confirmation_dialog_reply(
             title=f'Delete {pluralize("Tag", len(tags))}', question=question)
         if reply == QMessageBox.StandardButton.Yes:

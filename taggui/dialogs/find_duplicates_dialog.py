@@ -989,6 +989,11 @@ class FindDuplicatesDialog(QDialog):
         self.db_path = image_list_model.storage.db_path
         self._scanner = None
         self._model_change_pending = False
+        # Whether the group preview (`_PreviewDialog`) is currently open —
+        # it holds this group's keep widgets, so a model-change regroup
+        # that rebuilt the boxes underneath it would destroy them (see
+        # `_apply_model_change` and `_show_preview`).
+        self._preview_open = False
         self._progress_dialog: QProgressDialog | None = None
         self._scan_generation = 0
         self._scanned_count = 0
@@ -1447,22 +1452,25 @@ class FindDuplicatesDialog(QDialog):
         last scan's in-memory state — a no-op until a scan has run. A
         "Scan" press afterwards still runs a full rescan when the scanned
         image set has changed (the fast in-memory regroup is unavailable
-        then). While a scan is in flight the regroup is refused and the
-        change stays *pending*: a regroup over a running scan's state is
-        meaningless, and the scan's finish path (finished, cancelled or
-        failed) applies it over the final state instead."""
-        if self._scanner is not None:
+        then). While a scan is in flight, or the group preview is open, the
+        regroup is refused and the change stays *pending*: a regroup over a
+        running scan's state is meaningless, and the preview holds the shown
+        groups' keep widgets — rebuilding the boxes under it would destroy
+        them, so the change is applied when the preview closes instead (see
+        `_show_preview`). The scan's finish path (finished, cancelled or
+        failed) applies a pending change over the final state."""
+        if self._scanner is not None or self._preview_open:
             return
         self._model_change_pending = False
         self._update_scope_count_label()
         self._apply_grouping()
 
     def _apply_pending_model_change(self):
-        """The scan's cancel/failure path: a model change that landed while
-        the scan was in flight was refused by `_apply_model_change` (kept
-        pending) — apply it now: the scope count and the regroup over the
-        last completed scan's state (a cancel or a failure leaves it
-        untouched), so the shown groups follow the model."""
+        """Apply a model change that `_apply_model_change` refused (kept
+        pending) because a scan was in flight or the preview was open —
+        now that it is gone: the scope count and the regroup over the last
+        scan's state (a cancel or a failure leaves it untouched), so the
+        shown groups follow the model."""
         if not self._model_change_pending:
             return
         self._model_change_pending = False
@@ -3041,7 +3049,22 @@ class FindDuplicatesDialog(QDialog):
         dialog = _PreviewDialog(self, keep_widgets, index,
                                 self._thumbnails, self._stats, relations)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.exec()
+        # The preview holds this group's keep widgets: a model-change
+        # regroup that rebuilt the boxes underneath it would destroy them,
+        # and the next keep toggle / navigation in the preview would then
+        # hit a deleted C++ object. While it is open `_apply_model_change`
+        # keeps the change pending; apply it once the preview is gone.
+        self._preview_open = True
+        try:
+            dialog.exec()
+        finally:
+            self._preview_open = False
+            if self._model_change_pending:
+                # Deferred to the next event-loop turn so the regroup does
+                # not run inside the click event that opened the preview
+                # (it deletes the card widgets the click is on). The
+                # receiver keeps the call scoped to a live dialog.
+                QTimer.singleShot(0, self, self._apply_pending_model_change)
 
     # ------------------------------------------------------------------
     # Card menu and group-ignore actions

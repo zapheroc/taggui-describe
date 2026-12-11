@@ -835,10 +835,16 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   `_apply_model_change` on the next event-loop turn (`QTimer.singleShot(0,
   self, ...)` — the receiver keeps the call scoped to a live dialog): the
   scope count plus `_apply_grouping()` (the in-memory regroup — a no-op
-  until a scan has run, and refused while one is in flight, where the change
-  stays *pending* and the scan's finish path applies it: a finished scan
-  applies it over the new results, a cancelled/failed one over the last
-  completed scan's state via `_apply_pending_model_change`). Without this,
+  until a scan has run, and refused — the change stays *pending* — while a
+  scan is in flight or the group preview is open: a regroup over a running
+  scan's state is meaningless, and the preview holds the shown groups' keep
+  widgets, so rebuilding the boxes under it would destroy them. The pending
+  change is applied by the scan's finish path (a finished scan over the new
+  results, a cancelled/failed one over the last completed scan's state, via
+  `_apply_pending_model_change`), or when the preview closes —
+  `_show_preview` defers `_apply_pending_model_change` to the next
+  event-loop turn, so the regroup does not run inside the click event that
+  opened the preview). Without this,
   the displayed groups stayed stale — a file the refresh removed from the
   model still shown in its group — until a "Scan" press or a "Show ignored"
   toggle (and a "Scan" while the model was stale would re-include the gone
@@ -1195,10 +1201,14 @@ describes the *older* in-thread design.
 5. For each result, `CaptioningThread` computes new tags/description based on
    the `caption_position` setting (`add_caption_to_tags` /
    `add_caption_to_description` in `captioning_thread.py`) and emits
-   `caption_generated(QModelIndex, str, list)` — **(index, description, tags)** —
-   which `MainWindow.connect_auto_captioner_signals` routes to
-   `update_image_description` (if description is not None) or
-   `update_image_tags`.
+   `caption_generated(str, str, list)` — **(path, description, tags)** —
+   which `MainWindow.on_caption_generated` re-resolves to its row by path
+   (the connection is queued, so the list may have shifted since the thread
+   read the image, and the image may have left the list entirely — a gone
+   image is skipped instead of writing through a stale index) and routes to
+   `update_image_description` (a truthy description — the typed signal
+   delivers `None` as `''`) or `update_image_tags`, then reloads the tag
+   editor.
 
 **Worker protocol** (queues of tuples, in `model_worker.py` /
 `model_subprocess_manager.py`):

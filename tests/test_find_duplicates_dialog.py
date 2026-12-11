@@ -2992,6 +2992,68 @@ class TestModelChangeWhileDialogOpen:
             if image.path.name.startswith('p2')}
         assert dialog.scope_count_label.text() == '(3 images)'
 
+    def test_model_change_is_deferred_while_a_preview_is_open(
+            self, make_dialog, load_images, monkeypatch):
+        # The preview holds the group's keep widgets. A model change that
+        # lands while it is open must not rebuild the boxes underneath it
+        # (that would destroy the widgets the preview references, and the
+        # next keep toggle / navigation would hit a deleted C++ object):
+        # the regroup is refused and kept pending, then applied when the
+        # preview closes.
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (200, 100)),
+                        ('c.png', (64, 48)), ('d.png', (300, 100))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10, links={(0, 1): 3, (2, 3): 3})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 2
+
+        group_cards = dialog._group_cards[0]
+        removed_image = _member_image(group_cards.cards[0][1])
+        removed_image.path.unlink()
+        observed = {}
+
+        class _FakePreviewDialog:
+            def __init__(self, parent, keep_widgets, index, thumbnails=None,
+                         stats=None, relations=None):
+                pass
+
+            def setAttribute(self, *args):
+                pass
+
+            def exec(self):
+                # The refresh lands while the preview is open; the
+                # coalesced regroup fires on the next event-loop turn.
+                _simulate_reload(model, removed_image.path.parent,
+                                 removed=[removed_image.path])
+                QApplication.processEvents()
+                observed['pending'] = dialog._model_change_pending
+                observed['groups'] = len(dialog._groups)
+                return 0
+
+        monkeypatch.setattr(fdd, '_PreviewDialog', _FakePreviewDialog)
+        dialog._show_preview(group_cards, group_cards.cards[0][1])
+
+        # While the preview was open the regroup was refused: the change
+        # stayed pending and the shown groups were untouched.
+        assert observed['pending'] is True
+        assert observed['groups'] == 2
+
+        # Closing the preview applies the deferred change on the next
+        # event-loop turn: the group lost its removed member (a 1-image
+        # group is not a group) and dropped.
+        deadline = time.time() + 10
+        while dialog._model_change_pending and time.time() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert not dialog._model_change_pending
+        assert len(dialog._groups) == 1
+        shown = {_member_image(member).path
+                 for group in dialog._groups
+                 for member in _group_members(group)}
+        assert removed_image.path not in shown
+
 
 # --- The destructive and other group actions ----------------------------------
 #

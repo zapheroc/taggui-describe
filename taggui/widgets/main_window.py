@@ -761,9 +761,10 @@ class MainWindow(QMainWindow):
         tags of the loaded images, and (when the SQLite database is the
         active storage backend) all the tags stored in it too, so that every
         tag ever used is offered no matter which folder is open. The count of
-        a tag is always how many of the loaded images use it, so the tags the
-        user is using most in the current folder sort first and tags that are
-        only in the database sort last (alphabetically), ready to be added.
+        a tag is how many times it appears across the loaded images, so the
+        tags the user is using most in the current folder sort first and tags
+        that are only in the database sort last (alphabetically), ready to be
+        added.
 
         This runs for every caption, so it must stay cheap: the database's
         tag names are cached (`_cached_database_tag_names`), and a cache
