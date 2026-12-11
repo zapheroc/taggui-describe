@@ -22,6 +22,7 @@ import pytest
 
 from auto_captioning import models_list
 from auto_captioning.settings_group import (LLAMA_GROUPS, PIXAI_TAGGER_GROUPS,
+                                            QWEN38_GROUPS,
                                             TRANSFORMERS_GROUPS,
                                             WD_TAGGER_GROUPS)
 
@@ -50,7 +51,8 @@ FAKE_BACKENDS = {
                                             PIXAI_TAGGER_GROUPS),
     'auto_captioning.models.wd_tagger': ('WdTagger', WD_TAGGER_GROUPS),
     'auto_captioning.models.gemma_4': ('Gemma4', LLAMA_GROUPS),
-    'auto_captioning.models.qwen_3_8': ('Qwen38', LLAMA_GROUPS),
+    # The Qwen 3.8 shows the extra reasoning-effort row.
+    'auto_captioning.models.qwen_3_8': ('Qwen38', QWEN38_GROUPS),
     'auto_captioning.transformers_captioning_model':
         ('TransformersCaptioningModel', TRANSFORMERS_GROUPS),
 }
@@ -198,7 +200,7 @@ class TestGetSettingGroups:
         assert (models_list.get_setting_groups(
             'llmfan46/gemma-4-31B-it-uncensored-heretic') == LLAMA_GROUPS)
         assert (models_list.get_setting_groups(
-            'HauhauCS/Qwen3.8-27B-Uncensored') == LLAMA_GROUPS)
+            'HauhauCS/Qwen3.8-27B-Uncensored') == QWEN38_GROUPS)
         assert (models_list.get_setting_groups('owner/unknown')
                 == TRANSFORMERS_GROUPS)
 
@@ -212,7 +214,7 @@ class TestGetSettingGroups:
         from auto_captioning.settings_group import SHARED_GROUPS, \
             SettingGroup
         for groups in (TRANSFORMERS_GROUPS, PIXAI_TAGGER_GROUPS,
-                       WD_TAGGER_GROUPS, LLAMA_GROUPS):
+                       WD_TAGGER_GROUPS, LLAMA_GROUPS, QWEN38_GROUPS):
             assert groups
         # Regression (n1): the group values are the user-visible labels
         # (`_register` renders `group.value` as the row label) — this one
@@ -230,6 +232,25 @@ class TestGetSettingGroups:
         assert SettingGroup.TAGGER in PIXAI_TAGGER_GROUPS
         assert SettingGroup.SEED in LLAMA_GROUPS
         assert SettingGroup.SEED not in TRANSFORMERS_GROUPS
+        # The llama.cpp load/thinking rows: shown for both llama models,
+        # and the reasoning-effort row is Qwen 3.8 only.
+        for group in (SettingGroup.N_CTX, SettingGroup.GPU_LAYERS,
+                      SettingGroup.KV_CACHE_TYPE,
+                      SettingGroup.ENABLE_THINKING):
+            assert group in LLAMA_GROUPS
+            assert group in QWEN38_GROUPS
+            assert group not in TRANSFORMERS_GROUPS
+            assert group not in WD_TAGGER_GROUPS
+            assert group not in PIXAI_TAGGER_GROUPS
+        assert SettingGroup.REASONING_EFFORT in QWEN38_GROUPS
+        assert SettingGroup.REASONING_EFFORT not in LLAMA_GROUPS
+        # The llama rows are advanced (hidden behind the toggle); the
+        # thinking checkbox is a basic row.
+        for group in (SettingGroup.N_CTX, SettingGroup.GPU_LAYERS,
+                      SettingGroup.KV_CACHE_TYPE):
+            assert group.is_advanced
+        assert not SettingGroup.ENABLE_THINKING.is_advanced
+        assert not SettingGroup.REASONING_EFFORT.is_advanced
 
 
 # --- _import_llama_model -------------------------------------------------------------

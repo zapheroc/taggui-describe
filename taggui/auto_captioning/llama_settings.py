@@ -1,0 +1,149 @@
+"""
+The llama.cpp backend's model-load and thinking settings, as plain data.
+
+The settings form (`widgets/auto_captioner.py`, imported at app startup)
+and the llama model classes both need the KV-cache type mapping, the
+per-model defaults and the chat-template variables, but only the model
+classes may import `llama_cpp` (the lazy-startup invariant, see
+`auto_captioning/models_list.py`). This module is pure Python, so it can
+be imported from anywhere — including the settings form — and unit-tested
+headless.
+"""
+# The KV cache quantization options and their `ggml_type` values (the
+# `type_k` / `type_v` arguments of `llama_cpp.Llama.__init__`; see the
+# `ggml_type` enum documented in `llama_cpp/llama.py`). The quantized
+# types require `flash_attn`, which the app always enables.
+KV_CACHE_TYPES: dict[str, int] = {
+    'F16': 1,
+    'Q4_0': 2,
+    'Q5_1': 7,
+    'Q8_0': 8,
+}
+KV_CACHE_TYPE_NAMES: list[str] = list(KV_CACHE_TYPES)
+
+# The Qwen 3.8 chat template's `reasoning_effort` values — the template
+# raises on anything else. Deliberately NOT the OpenAI low/medium/high
+# set: the template's default is `xhigh`.
+REASONING_EFFORTS: list[str] = ['xhigh', 'medium', 'low']
+
+# The GPU-layers spin box's maximum for a llama model whose layer count
+# the app does not know (the combo box is editable, so a user can enter a
+# custom id that still dispatches to the llama backend).
+UNKNOWN_GPU_LAYERS_MAX = 256
+
+# The llama.cpp load and thinking defaults. The values mirror what the
+# model classes used to hard-code, so the first launch behaves exactly as
+# before: Q8_0 KV cache, all layers on the GPU, thinking off. The per-
+# model `n_ctx` defaults (the Gemma 4 needs the smaller one — its
+# sliding-window layers fall back to a full-size KV cache at larger
+# contexts and fail to create the context) come from
+# `get_llama_defaults`, not from here; this section's `n_ctx` is the
+# fallback for an unknown model.
+DEFAULT_LLAMA_SETTINGS: dict = {
+    'n_ctx': 4096,
+    'n_gpu_layers': -1,
+    'kv_cache_type': 'Q8_0',
+    'enable_thinking': False,
+    'reasoning_effort': 'xhigh',
+}
+
+# Per-model defaults: `n_ctx` (the context size the model used to be
+# loaded with) and `gpu_layers_max` (the model's main / repeating layer
+# count, the value `n_gpu_layers` is clamped to; −1 "All" is never
+# affected. The Qwen 3.8's MTP/nextn layer is allocated separately by
+# libllama and is not counted here).
+_GEMMA4_DEFAULTS = {'n_ctx': 4096, 'gpu_layers_max': 60}
+_QWEN38_DEFAULTS = {'n_ctx': 8192, 'gpu_layers_max': 64}
+
+
+def get_llama_settings(caption_settings: dict) -> dict:
+    """The `llama_settings` sub-dict of `caption_settings`, filled in
+    with the defaults for every key.
+
+    The form always fills the section, but the model reads it leniently:
+    a missing section or key falls back to the default, so hand-built
+    `caption_settings` dicts keep working. The input is not mutated."""
+    settings = dict(DEFAULT_LLAMA_SETTINGS)
+    settings.update(caption_settings.get('llama_settings') or {})
+    return settings
+
+
+def get_llama_defaults(model_id: str) -> dict:
+    """The per-model llama.cpp load defaults for `model_id`:
+    `{'n_ctx': int, 'gpu_layers_max': int | None}`.
+
+    Mirrors `models_list.get_model_class`'s dispatch for the llama
+    models (same substring matching, same precedence) but returns plain
+    values, so the settings form can apply them without importing a model
+    class (which would load `llama_cpp`). An id the app does not know
+    gets the safe fallback and a `None` layer count — the form then uses
+    `UNKNOWN_GPU_LAYERS_MAX`."""
+    lowercase_model_id = model_id.lower()
+    if 'gemma-4-31b' in lowercase_model_id:
+        return dict(_GEMMA4_DEFAULTS)
+    if 'qwen3.8' in lowercase_model_id:
+        return dict(_QWEN38_DEFAULTS)
+    return {'n_ctx': DEFAULT_LLAMA_SETTINGS['n_ctx'], 'gpu_layers_max': None}
+
+
+def build_llama_kwargs(llama_settings: dict) -> dict:
+    """The `Llama` constructor keyword arguments for `llama_settings`
+    (the context size, the GPU-layer offload and the KV cache
+    quantization)."""
+    kv_cache_type = llama_settings.get('kv_cache_type')
+    if kv_cache_type not in KV_CACHE_TYPES:
+        kv_cache_type = DEFAULT_LLAMA_SETTINGS['kv_cache_type']
+    ggml_type = KV_CACHE_TYPES[kv_cache_type]
+    return {
+        'n_ctx': int(llama_settings.get('n_ctx',
+                                        DEFAULT_LLAMA_SETTINGS['n_ctx'])),
+        'n_gpu_layers': int(llama_settings.get(
+            'n_gpu_layers', DEFAULT_LLAMA_SETTINGS['n_gpu_layers'])),
+        # The quantized KV cache types require flash attention; the app
+        # always enables it.
+        'flash_attn': True,
+        'verbose': False,
+        'type_k': ggml_type,
+        'type_v': ggml_type,
+    }
+
+
+def build_template_variables(llama_settings: dict,
+                             supports_reasoning_effort: bool) -> dict:
+    """The variables rendered into the GGUF chat template for
+    `llama_settings`.
+
+    `enable_thinking` is passed explicitly for both models: with
+    thinking off the Qwen template still renders its (empty) thinking
+    block — the model's behavior before this setting existed. The
+    `reasoning_effort` variable is passed only for models whose template
+    takes it, and only while thinking is on (the template reads it in
+    the thinking branch only)."""
+    variables = {'enable_thinking': bool(
+        llama_settings.get('enable_thinking',
+                           DEFAULT_LLAMA_SETTINGS['enable_thinking']))}
+    if variables['enable_thinking'] and supports_reasoning_effort:
+        effort = llama_settings.get('reasoning_effort')
+        if effort not in REASONING_EFFORTS:
+            effort = DEFAULT_LLAMA_SETTINGS['reasoning_effort']
+        variables['reasoning_effort'] = effort
+    return variables
+
+
+def split_thinking_block(caption: str, end_token: str | None) -> tuple[str, str]:
+    """Split a raw completion into `(thinking, caption)`.
+
+    A thinking model writes its reasoning block, then the answer, and the
+    block's end token is rendered as literal text in the completion, so
+    the split is at the end token's *last* occurrence: the text before it
+    (stripped) is the thinking, the text after it (stripped) the caption.
+    Either half may be empty: a completion cut off at the token has no
+    caption, and a model that emits the token immediately (thinking off
+    primes an empty thinking block) has no thinking. When the token is
+    absent (a completion truncated inside the block, or one that skipped
+    the block) the whole text is the caption — that case is ambiguous, so
+    the text is kept rather than dropped."""
+    if end_token and end_token in caption:
+        thinking, after = caption.rsplit(end_token, 1)
+        return thinking.strip(), after.strip()
+    return '', caption

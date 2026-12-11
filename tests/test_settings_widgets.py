@@ -263,6 +263,49 @@ def test_captioner_form_labels_word_wrap(make_captioner_dock):
     container.close()
 
 
+def test_every_captioner_setting_has_a_tooltip(make_captioner_dock):
+    # Every settings row explains itself on hover (the tooltips mirror the
+    # README's "Captioning parameters" section), including the rows hidden
+    # for the initially selected model — the widgets exist regardless.
+    _container, form = make_captioner_dock(300)
+    settings_widgets = [
+        form.model_combo_box,
+        form.caption_position_combo_box,
+        form.prompt_text_edit,
+        form.caption_start_line_edit,
+        form.remove_tag_separators_check_box,
+        form.enable_thinking_check_box,
+        form.reasoning_effort_combo_box,
+        form.device_combo_box,
+        form.load_in_4_bit_check_box,
+        form.show_probabilities_check_box,
+        form.min_probability_spin_box,
+        form.max_tags_spin_box,
+        form.tags_to_exclude_text_edit,
+        form.bad_words_line_edit,
+        form.forced_words_line_edit,
+        form.seed_spin_box,
+        form.min_new_tokens_spin_box,
+        form.max_new_tokens_spin_box,
+        form.num_beams_spin_box,
+        form.length_penalty_spin_box,
+        form.use_sampling_check_box,
+        form.temperature_spin_box,
+        form.top_k_spin_box,
+        form.top_p_spin_box,
+        form.repetition_penalty_spin_box,
+        form.no_repeat_ngram_size_spin_box,
+        form.n_ctx_spin_box,
+        form.gpu_layers_slider,
+        form.kv_cache_type_combo_box,
+        form.gpu_index_spin_box,
+        *form.pixai_threshold_spin_boxes.values(),
+    ]
+    for widget in settings_widgets:
+        assert widget.toolTip(), (
+            f'{type(widget).__name__} has no tooltip')
+
+
 def test_narrow_captioner_dock_needs_no_horizontal_scrollbar(
         qapp, make_captioner_dock_full):
     # One model per captioning family (the row sets they show differ), the

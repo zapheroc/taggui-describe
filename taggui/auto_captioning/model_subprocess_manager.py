@@ -14,11 +14,20 @@ _RESPONSE_POLL_INTERVAL = 0.5
 def _config_signature(caption_settings):
     """Keys that require a fresh process when they change."""
     # TODO: The signature will be different for an llama-cpp-python model and transformers model
+    # The llama.cpp model-load settings are `Llama` constructor arguments,
+    # so they cannot be applied to an already-loaded model. The thinking
+    # settings are deliberately NOT here: they are chat-template variables
+    # the worker updates in place on the reuse path (see
+    # `LlamaCaptioningModel.update_caption_settings`).
+    llama_settings = caption_settings.get('llama_settings') or {}
     return (
         caption_settings.get('model_id'),
         str(caption_settings.get('device')),
         caption_settings.get('load_in_4_bit'),
         caption_settings.get('gpu_index'),
+        llama_settings.get('n_ctx'),
+        llama_settings.get('n_gpu_layers'),
+        llama_settings.get('kv_cache_type'),
     )
 
 

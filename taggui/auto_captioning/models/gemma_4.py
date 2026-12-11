@@ -4,6 +4,13 @@ from auto_captioning.llama_captioning_model import LlamaCaptioningModel
 class Gemma4(LlamaCaptioningModel):
     """Gemma 4 31B uncensored (Heretic) image captioning model."""
 
+    # With thinking on the model writes its reasoning in a
+    # `<|channel>...<channel|>` block (the template's own `strip_thinking`
+    # macro drops exactly these segments); the token that closes it is
+    # rendered as literal text in the completion, so `generate_caption`
+    # keeps only the text after its last occurrence.
+    thinking_end_token = '<channel|>'
+
     @staticmethod
     def get_default_prompt() -> str:
         return 'Describe this image in extensive detail. Use explicit uncensored language without any euphmisms. Output only the image description.'
@@ -19,14 +26,3 @@ class Gemma4(LlamaCaptioningModel):
     @staticmethod
     def get_vision_file_name() -> str:
         return 'gemma-4-31B-it-mmproj-BF16.gguf'
-
-    @staticmethod
-    def get_llama_kwargs() -> dict:
-        kwargs = LlamaCaptioningModel.get_llama_kwargs()
-        # Gemma 4 uses hybrid sliding-window attention. At the default
-        # context size its sliding-window layers fall back to a full-size
-        # KV cache and context creation fails with "Failed to create
-        # llama_context" (not enough memory), so load it with the smaller
-        # context size that fits.
-        kwargs['n_ctx'] = 4096
-        return kwargs

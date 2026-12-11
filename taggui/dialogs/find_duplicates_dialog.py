@@ -2803,11 +2803,20 @@ class FindDuplicatesDialog(QDialog):
     @Slot(str, str, int, int, object)
     def _on_card_decode_finished(self, key: str, path: str, generation: int,
                                  size: int, image: object):
-        self._card_decode_pending.discard(key)
         if generation != self._card_decode_generation:
             # A newer size change superseded this decode (its result is
-            # for another size): discard it.
+            # for another size): discard it. The pending entry is
+            # dropped only *after* this check: the pending set is keyed
+            # by content only, so an entry that is still present
+            # belongs to a replacement decode that the superseding
+            # size change queued for the same content — dropping it
+            # here would let a rebuild queue a second decode of it,
+            # whose landing would insert the pixmap a second time and
+            # count its bytes twice. If the content was not
+            # re-queued, its entry was already cleared by the
+            # generation bump, so nothing is left behind either way.
             return
+        self._card_decode_pending.discard(key)
         if image is None or image.isNull():
             # The file could not be read or decoded: the card keeps its
             # placeholder.

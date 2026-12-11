@@ -68,6 +68,7 @@ class FocusedScrollSettingsDoubleSpinBox(FocusedScrollMixin, QDoubleSpinBox):
 class SettingsSpinBox(QSpinBox):
     def __init__(self, key: str, default: int, minimum: int, maximum: int):
         super().__init__()
+        self.key = key
         self.setRange(minimum, maximum)
         settings = get_settings()
         self.setValue(settings.value(key, default, type=int))
