@@ -988,6 +988,12 @@ class FindDuplicatesDialog(QDialog):
         # text-file mode they only ever touch the similarity tables).
         self.db_path = image_list_model.storage.db_path
         self._scanner = None
+        self._model_change_pending = False
+        # Whether the group preview (`_PreviewDialog`) is currently open —
+        # it holds this group's keep widgets, so a model-change regroup
+        # that rebuilt the boxes underneath it would destroy them (see
+        # `_apply_model_change` and `_show_preview`).
+        self._preview_open = False
         self._progress_dialog: QProgressDialog | None = None
         self._scan_generation = 0
         self._scanned_count = 0
@@ -1328,6 +1334,25 @@ class FindDuplicatesDialog(QDialog):
         # initial mode) cannot trigger a mode switch.
         self.mode_combo_box.currentTextChanged.connect(
             self._on_mode_changed)
+        # Keep the shown results in step with the model. The dialog is
+        # application-modal, so the model changes while it is shown only
+        # via work that was already in flight: a refresh that started
+        # before the dialog opened (an in-app delete or F5 just before it)
+        # and the directory reload the dialog's own destructive action
+        # started (the fast-diff refresh lands asynchronously). The
+        # structural signals (row insertions/removals, resets — never
+        # `dataChanged`, which fires for every thumbnail and tag edit)
+        # re-run the in-memory regroup over the last scan's state and
+        # refresh the scope count (a no-op until a scan has run). Without
+        # this, the displayed groups stay stale — a file the refresh
+        # removed from the model is still shown in its group — until the
+        # user presses "Scan" or toggles "Show ignored".
+        self.image_list_model.rowsInserted.connect(
+            self._schedule_model_change_update)
+        self.image_list_model.rowsRemoved.connect(
+            self._schedule_model_change_update)
+        self.image_list_model.modelReset.connect(
+            self._schedule_model_change_update)
         # The exact-duplicate scan reads no file (it groups by the content
         # hash the app already computed), so it runs as soon as the dialog
         # is opened and the groups are visible without pressing "Scan".
@@ -1406,6 +1431,51 @@ class FindDuplicatesDialog(QDialog):
         count = len(self._images_in_scope())
         self.scope_count_label.setText(
             f'({count} {pluralize("image", count)})')
+
+    def _schedule_model_change_update(self):
+        """Coalesce the model's structural signals into one update on the
+        next event-loop turn: a refresh's `apply_refresh_result` emits one
+        `rowsRemoved` per removed file (plus one `rowsInserted` for the
+        additions) in a single synchronous call — regrouping on every
+        signal would rebuild the group boxes once per removed file."""
+        if self._model_change_pending:
+            return
+        self._model_change_pending = True
+        # The receiver keeps the call scoped to a live dialog: a dialog
+        # that is closed before the turn arrives drops it.
+        QTimer.singleShot(0, self, self._apply_model_change)
+
+    @Slot()
+    def _apply_model_change(self):
+        """The coalesced model change (see `_schedule_model_change_update`):
+        refresh the scope count and re-derive the shown groups from the
+        last scan's in-memory state — a no-op until a scan has run. A
+        "Scan" press afterwards still runs a full rescan when the scanned
+        image set has changed (the fast in-memory regroup is unavailable
+        then). While a scan is in flight, or the group preview is open, the
+        regroup is refused and the change stays *pending*: a regroup over a
+        running scan's state is meaningless, and the preview holds the shown
+        groups' keep widgets — rebuilding the boxes under it would destroy
+        them, so the change is applied when the preview closes instead (see
+        `_show_preview`). The scan's finish path (finished, cancelled or
+        failed) applies a pending change over the final state."""
+        if self._scanner is not None or self._preview_open:
+            return
+        self._model_change_pending = False
+        self._update_scope_count_label()
+        self._apply_grouping()
+
+    def _apply_pending_model_change(self):
+        """Apply a model change that `_apply_model_change` refused (kept
+        pending) because a scan was in flight or the preview was open —
+        now that it is gone: the scope count and the regroup over the last
+        scan's state (a cancel or a failure leaves it untouched), so the
+        shown groups follow the model."""
+        if not self._model_change_pending:
+            return
+        self._model_change_pending = False
+        self._update_scope_count_label()
+        self._apply_grouping()
 
     # ------------------------------------------------------------------
     # Scanning
@@ -1581,6 +1651,7 @@ class FindDuplicatesDialog(QDialog):
             if progress is not None:
                 progress.reset()
             self._set_scan_controls_enabled(True)
+            self._apply_pending_model_change()
             self.status_label.setText('Scan cancelled.')
             return
         # The in-memory scan state (the cards outlive the scanner, which is
@@ -1605,6 +1676,13 @@ class FindDuplicatesDialog(QDialog):
             progress.show()
             progress.raise_()
         QApplication.processEvents()
+        if self._model_change_pending:
+            # A model change landed while the scan was in flight (the
+            # coalesced update was refused, see `_apply_model_change`):
+            # apply its scope-count part here; the regroup below runs
+            # over the new results anyway.
+            self._model_change_pending = False
+            self._update_scope_count_label()
         self._apply_grouping()
         if progress is not None:
             progress.reset()
@@ -1627,6 +1705,7 @@ class FindDuplicatesDialog(QDialog):
             if progress is not None:
                 progress.reset()
             self._set_scan_controls_enabled(True)
+            self._apply_pending_model_change()
             self.status_label.setText('Scan cancelled.')
             return
         # The stats outlive the scanner (it is released from the registry
@@ -1643,6 +1722,13 @@ class FindDuplicatesDialog(QDialog):
             progress.show()
             progress.raise_()
         QApplication.processEvents()
+        if self._model_change_pending:
+            # A model change landed while the scan was in flight (the
+            # coalesced update was refused, see `_apply_model_change`):
+            # apply its scope-count part here; the regroup below runs
+            # over the new results anyway.
+            self._model_change_pending = False
+            self._update_scope_count_label()
         self._apply_grouping()
         if progress is not None:
             progress.reset()
@@ -1661,9 +1747,11 @@ class FindDuplicatesDialog(QDialog):
             progress.reset()
         if scanner.cancelled:
             self.status_label.setText(message)
+            self._apply_pending_model_change()
             return
         QMessageBox.critical(self, 'Find Duplicates',
                              f'The scan failed: {message}')
+        self._apply_pending_model_change()
 
     def done(self, result: int):
         # Stop a running scan when the dialog closes (Close button, Escape or
@@ -2961,7 +3049,22 @@ class FindDuplicatesDialog(QDialog):
         dialog = _PreviewDialog(self, keep_widgets, index,
                                 self._thumbnails, self._stats, relations)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.exec()
+        # The preview holds this group's keep widgets: a model-change
+        # regroup that rebuilt the boxes underneath it would destroy them,
+        # and the next keep toggle / navigation in the preview would then
+        # hit a deleted C++ object. While it is open `_apply_model_change`
+        # keeps the change pending; apply it once the preview is gone.
+        self._preview_open = True
+        try:
+            dialog.exec()
+        finally:
+            self._preview_open = False
+            if self._model_change_pending:
+                # Deferred to the next event-loop turn so the regroup does
+                # not run inside the click event that opened the preview
+                # (it deletes the card widgets the click is on). The
+                # receiver keeps the call scoped to a live dialog.
+                QTimer.singleShot(0, self, self._apply_pending_model_change)
 
     # ------------------------------------------------------------------
     # Card menu and group-ignore actions
