@@ -472,6 +472,49 @@ def test_deferred_updates_flush_at_run_end(main_window):
     assert resets == [1]
 
 
+# --- `on_caption_generated` (the caption is applied by path) ---------------------
+
+
+def test_caption_generated_applies_the_tags_by_path(load_window_images):
+    """The signal carries the image's path, and the slot re-resolves the
+    row at the moment of the write: the image receives the caption's tags,
+    and the counter moves through the per-caption delta path (the model's
+    `dataChanged`, not a second handler)."""
+    window = load_window_images(
+        lambda d: [make_image(d / 'a.png'), make_image(d / 'b.png')])
+    model = window.image_list_model
+    window.auto_captioner.caption_generated.emit(
+        str(model.images[0].path), '', ['caption tag'])
+    assert model.images[0].tags == ['caption tag']
+    assert model.images[1].tags == []
+    assert window.tag_counter_model.tag_counter == \
+        Counter({'caption tag': 1})
+
+
+def test_caption_generated_applies_the_description_by_path(
+        load_window_images):
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    model = window.image_list_model
+    window.auto_captioner.caption_generated.emit(
+        str(model.images[0].path), 'the caption', ['ignored'])
+    assert model.images[0].description == 'the caption'
+    assert model.images[0].tags == []
+    # A description-only caption neither recounts nor refreshes the
+    # suggestions.
+    assert window.tag_counter_model.tag_counter == Counter()
+
+
+def test_caption_generated_for_a_missing_image_changes_nothing(main_window):
+    """A path that left the list between the caption and the slot (the
+    signal is queued, so the list may have shifted) is skipped without an
+    error — writing through its stale index would have landed on the
+    wrong image."""
+    main_window.auto_captioner.caption_generated.emit(
+        '/no/such/image.png', '', ['tag'])
+    assert main_window.image_list_model.rowCount() == 0
+    assert main_window.tag_counter_model.tag_counter == Counter()
+
+
 # --- `update_image_tags` (the tag list commit path) ------------------------------
 
 @pytest.mark.parametrize('file_tags, new_list, action', [

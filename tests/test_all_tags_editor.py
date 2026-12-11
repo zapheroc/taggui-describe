@@ -280,7 +280,7 @@ def test_delete_key_end_to_end(load_window_images, qtbot, monkeypatch,
     # The title never carries a count (the question does).
     assert questions == [
         ('Delete Tags',
-         'Delete 5 instances of tags "zeta" and "alpha"?')]
+         'Delete tags "zeta" and "alpha" from 5 images?')]
     assert emitted == [['zeta', 'alpha']]
     # All instances are gone in memory (a: [], b: [], c: ['mid']).
     assert [list(image.tags) for image in model.images] == [[], [], ['mid']]
@@ -329,7 +329,7 @@ def test_delete_key_10_plus_tags_abbreviated_question(load_window_images,
 
     # Ten or more tags: the question abbreviates the list.
     assert questions == [('Delete Tags',
-                          'Delete 10 instances of 10 tags?')]
+                          'Delete 10 tags from 10 images?')]
     assert emitted == [list(tags)]
     assert window.image_list_model.images[0].tags == []
 
@@ -507,7 +507,7 @@ def test_delete_key_with_pending_deferred_reset(load_window_images, qtbot,
         # pending flag is checked through the flush count instead).
         assert len(flushes) == flushes_before + 1
         assert questions == [('Delete Tag',
-                              'Delete 2 instances of tag "zeta"?')]
+                              'Delete tag "zeta" from 2 images?')]
         assert emitted == [['zeta']]
     finally:
         counter.defer_view_reset = False
@@ -563,7 +563,7 @@ def test_rename_end_to_end(load_window_images, monkeypatch, tmp_path):
     assert tag_view.model().setData(tag_view.model().index(0, 0), 'omega',
                                     Qt.ItemDataRole.EditRole) is True
     assert questions == [
-        ('Rename Tag', 'Rename 3 instances of tag "zeta" to "omega"?')]
+        ('Rename Tag', 'Rename tag "zeta" to "omega" on 3 images?')]
     # The rename landed on every image in memory.
     assert [list(image.tags) for image in model.images] == [
         ['omega'], ['alpha', 'omega'], ['alpha', 'omega', 'mid']]

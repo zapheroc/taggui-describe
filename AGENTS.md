@@ -822,6 +822,34 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   the construction-time state is not final), `_on_keep_toggled`,
   `set_kept`, `set_group_ignored`, and the dialog's
   `_set_actions_enabled` (which loops the shown groups).
+- **The dialog follows the model** — the dialog is application-modal
+  (`exec()`'d), so while it is shown the model can only change through work
+  that was already in flight: a refresh that started before the dialog
+  opened (an in-app delete or F5 pressed just before it) and the directory
+  reload the dialog's own destructive action started (the fast-diff refresh
+  lands asynchronously). `__init__` therefore connects the model's
+  *structural* signals — `rowsInserted`, `rowsRemoved`, `modelReset`, never
+  `dataChanged` (which fires for every thumbnail and tag edit) — to
+  `_schedule_model_change_update`, which coalesces the burst (a refresh
+  emits one `rowsRemoved` per removed file in one synchronous call) into one
+  `_apply_model_change` on the next event-loop turn (`QTimer.singleShot(0,
+  self, ...)` — the receiver keeps the call scoped to a live dialog): the
+  scope count plus `_apply_grouping()` (the in-memory regroup — a no-op
+  until a scan has run, and refused while one is in flight, where the change
+  stays *pending* and the scan's finish path applies it: a finished scan
+  applies it over the new results, a cancelled/failed one over the last
+  completed scan's state via `_apply_pending_model_change`). Without this,
+  the displayed groups stayed stale — a file the refresh removed from the
+  model still shown in its group — until a "Scan" press or a "Show ignored"
+  toggle (and a "Scan" while the model was stale would re-include the gone
+  files: the in-scope set is the model snapshot, and the `phash` cache
+  serves their hashes without reading the file). An in-place content
+  replacement in a refresh is `dataChanged`-only and deliberately out of
+  scope — such a group updates on the next "Scan" press. (Moving a file
+  into a subfolder of the loaded directory re-adds it — the load is
+  recursive — and the regroup legitimately re-materializes its group under
+  the new path; the group key names the seed's content, so dismissals and
+  kept picks stay attached.)
 - **Keep picker** — the whole card is clickable: `_DuplicateCard`
   emits `clicked(bool)` on a left press anywhere on the card except inside
   the thumbnail zone registered via `set_preview_zone` (the argument is

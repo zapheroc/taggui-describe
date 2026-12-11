@@ -1623,25 +1623,41 @@ class MainWindow(QMainWindow):
                 self.all_tags_editor.isVisible()))
 
     def connect_auto_captioner_signals(self):
-        self.auto_captioner.caption_generated.connect(
-            lambda image_index, description, tags:
-                self.image_list_model.update_image_description(image_index, description)
-                if description else
-                self.image_list_model.update_image_tags(image_index, tags)
-            )
+        self.auto_captioner.caption_generated.connect(self.on_caption_generated)
         # While a run is in flight, the per-caption counter updates defer
         # the All Tags view reset (which re-lays out every tag row and
         # costs tens of milliseconds with a large tag vocabulary), and the
         # deferred reset is applied once, at the end of the run.
         self.auto_captioner.is_captioning_changed.connect(
             self.on_is_captioning_changed)
-        self.auto_captioner.caption_generated.connect(
-            lambda image_index, *_:
-            self.image_tags_editor.reload_image_tags_if_changed(image_index,
-                                                                image_index))
         self.auto_captioner.visibilityChanged.connect(
             lambda: self.toggle_auto_captioner_action.setChecked(
                 self.auto_captioner.isVisible()))
+
+    def on_caption_generated(self, image_path: str, description: str,
+                             tags: list[str]):
+        """
+        Apply one generated caption to its image. The caption was generated
+        from the image's state at an earlier point, and this signal is
+        queued, so the image is re-resolved by path here, at the latest
+        moment before the write: the list may have shifted (a delete, a
+        re-sort) since the captioning thread read the image, and writing
+        through a stale index would land on the wrong image. An image that
+        left the list by now is simply not updated.
+        """
+        row = self.image_list_model.path_to_row(Path(image_path))
+        if row is None:
+            return
+        image_index = self.image_list_model.index(row, 0)
+        if description:
+            # The typed signal delivers a `None` description as `''`, so
+            # branch on truthiness: tag positions carry no description.
+            self.image_list_model.update_image_description(image_index,
+                                                           description)
+        else:
+            self.image_list_model.update_image_tags(image_index, tags)
+        self.image_tags_editor.reload_image_tags_if_changed(image_index,
+                                                            image_index)
 
     def restore(self):
         # Restore the window geometry and state.

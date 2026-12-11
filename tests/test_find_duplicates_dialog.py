@@ -2692,6 +2692,307 @@ class TestRegroupAfterPerGroupAction:
         assert labels[c.path].text() == 'mirrored: 11 / 256'
 
 
+# --- The model changing while the dialog is open ------------------------------
+#
+# The dialog is application-modal (it is exec'd from the main window), so
+# the main window cannot act while it is shown — but model changes can
+# still land behind it: a refresh that was already in flight when the
+# dialog opened (an in-app delete or F5 just before it) and the directory
+# reload the dialog's own destructive action started (the fast-diff refresh
+# lands asynchronously). The dialog keeps the shown results in step with
+# the model: a structural model change (rows inserted or removed, a reset
+# — never `dataChanged`, which fires for every thumbnail and tag edit)
+# re-runs the in-memory regroup over the last scan's state (no file is
+# re-read, no database row is touched; a no-op until a scan has run) and
+# refreshes the scope count, coalesced to one regroup per burst of
+# signals. Without this, the displayed groups stay stale until the user
+# presses "Scan" or toggles "Show ignored": a file the refresh removed
+# from the model is still shown in its group.
+
+
+def _land_model_change(dialog):
+    """Let the coalesced model-change update run: the regroup is deferred
+    to the next event-loop turn (a refresh emits one `rowsRemoved` per
+    removed file in one synchronous call, and regrouping on every signal
+    would rebuild the group boxes once per file)."""
+    QApplication.processEvents()
+
+
+class TestModelChangeWhileDialogOpen:
+    def test_refresh_removing_an_image_updates_the_shown_groups(
+            self, make_dialog, load_images):
+        # The original repro: a refresh that was in flight when the dialog
+        # opened lands behind it and removes a group member from the model
+        # — the shown results follow the model immediately (the group is
+        # left with one image and is dropped), without a "Scan" press or a
+        # "Show ignored" toggle.
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (200, 100)),
+                        ('c.png', (64, 48)), ('d.png', (300, 100))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10, links={(0, 1): 3, (2, 3): 3})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 2
+        a, b, c, d = model.images
+        first_key = next(group.group_key for group in dialog._groups
+                         if a.content_hash in
+                         {member['hash'] for member in group.members})
+        other_key = next(group.group_key for group in dialog._groups
+                         if group.group_key != first_key)
+
+        # A refresh lands behind the open dialog: a.png is gone from disk
+        # and from the model (its group's representative, b.png, remains).
+        a.path.unlink()
+        _simulate_reload(model, a.path.parent, removed=[a.path])
+        _land_model_change(dialog)
+
+        assert len(dialog._groups) == 1
+        assert dialog._groups[0].group_key == other_key
+        paths = {_member_image(member).path
+                 for member in _group_members(dialog._groups[0])}
+        assert paths == {c.path, d.path}
+        assert len(dialog._group_cards) == 1
+        assert dialog.scope_count_label.text() == '(3 images)'
+        assert dialog.status_label.text() == \
+            'Found 1 similar group (2 images) among 4 scanned.'
+
+    def test_refresh_removing_a_copy_updates_the_shown_groups_in_exact_mode(
+            self, make_dialog, load_images):
+        # Duplicates mode (the auto-scanned dialog): the same defect — a
+        # refresh that lands behind the open dialog removes one copy of a
+        # group, and the group is dropped without a "Scan" press.
+        model = load_images(lambda directory: _populate_two_pairs(directory))
+        dialog = make_dialog(model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+        assert len(dialog._groups) == 2
+        removed = next(image for image in model.images
+                       if image.path.name == 'p1.png')
+
+        removed.path.unlink()
+        _simulate_reload(model, removed.path.parent, removed=[removed.path])
+        _land_model_change(dialog)
+
+        assert len(dialog._groups) == 1
+        assert {image.path for image in dialog._groups[0]} == {
+            image.path for image in model.images
+            if image.path.name.startswith('p2')}
+        assert len(dialog._group_cards) == 1
+        assert dialog.scope_count_label.text() == '(3 images)'
+        assert dialog.status_label.text() == \
+            'Found 1 duplicate group (2 images) among 4 scanned.'
+
+    def test_refresh_landing_mid_scan_is_reflected_when_the_scan_finishes(
+            self, make_dialog, load_images, monkeypatch):
+        # A refresh lands while the auto-scan is still running (it was in
+        # flight when the dialog opened): the regroup is deferred — a
+        # regroup over a running scan's state is refused — and the
+        # finished scan's groups are re-filtered against the model that
+        # changed meanwhile.
+        model = load_images(lambda directory: _populate_two_pairs(directory))
+        dialog = make_dialog(model)
+        # Keep the scan in flight: a no-op `run` (the `finished` signal
+        # never fires until the test finishes the scan by hand).
+        monkeypatch.setattr(fdd._DuplicateScanTask, 'run', lambda self: None)
+        dialog.show()
+        QApplication.processEvents()  # the deferred auto-scan starts
+        assert dialog._scanner is not None
+        removed = next(image for image in model.images
+                       if image.path.name == 'p1.png')
+        removed.path.unlink()
+        _simulate_reload(model, removed.path.parent, removed=[removed.path])
+        assert dialog._group_cards == []  # the regroup was refused
+
+        # The scan finishes with the groups it saw (all four images): the
+        # finish handler's regroup re-filters against the current model.
+        p1_copy = next(image for image in model.images
+                       if image.path.name == 'p1_copy.png')
+        p2 = next(image for image in model.images
+                  if image.path.name == 'p2.png')
+        p2_copy = next(image for image in model.images
+                       if image.path.name == 'p2_copy.png')
+        dialog._on_exact_scan_finished([[removed, p1_copy], [p2, p2_copy]],
+                                       0)
+
+        assert len(dialog._groups) == 1
+        assert {image.path for image in dialog._groups[0]} == {p2.path,
+                                                               p2_copy.path}
+
+    def test_refresh_readding_a_moved_copy_rematerializes_the_group(
+            self, make_dialog, load_images, monkeypatch):
+        # The per-group move into a subfolder of the loaded directory
+        # (the load is recursive, so the file re-enters the model under
+        # its new path): when the action's own reload lands, the group
+        # re-materializes with the moved copy — automatically, without a
+        # "Scan" press or a "Show ignored" toggle.
+        directory_holder = {}
+
+        def populate(directory):
+            directory_holder['path'] = directory
+            _populate_distinct(directory, [('a.png', (64, 48)),
+                                           ('b.png', (200, 100))])
+
+        model = load_images(populate)
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10, links={(0, 1): 2})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        group_key = dialog._groups[0].group_key
+        a, b = model.images[0], model.images[1]
+
+        destination = directory_holder['path'] / 'moved'
+        destination.mkdir()
+
+        class _FakeFileDialog:
+            @staticmethod
+            def getExistingDirectory(parent, title, directory):
+                return str(destination)
+
+        monkeypatch.setattr(fdd, 'QFileDialog', _FakeFileDialog)
+        dialog._group_cards[0]._on_group_move()
+        assert not a.path.exists()
+        new_path = destination / a.path.name
+        assert new_path.exists()
+
+        # The reload lands: the old path is gone, the new one is back.
+        new_image = Image(path=new_path, dimensions=a.dimensions,
+                          content_hash=a.content_hash)
+        _simulate_reload(model, directory_holder['path'],
+                         added=[new_image], removed=[a.path])
+        _land_model_change(dialog)
+
+        # The regroup re-materializes the group under the same key (it
+        # names the seed's content, not any path).
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        assert group.group_key == group_key
+        paths = {_member_image(member).path
+                 for member in _group_members(group)}
+        assert paths == {b.path, new_path}
+
+    def test_scan_press_during_the_reload_window_keeps_the_moved_image_out(
+            self, make_dialog, load_images, monkeypatch):
+        # A per-group move to a folder outside the loaded directory: the
+        # model still lists the moved file until the reload lands. A
+        # "Scan" press in that window takes the fast in-memory regroup
+        # path (the scanned image set is unchanged) — the moved image is
+        # excluded by the pending-removal set and its group is dropped;
+        # when the reload then lands, the auto-regroup is a no-op (the
+        # stale pending entry heals).
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (200, 100))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10, links={(0, 1): 2})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        a, b = model.images[0], model.images[1]
+
+        destination = a.path.parent.parent / 'outside'
+        destination.mkdir(parents=True, exist_ok=True)
+
+        class _FakeFileDialog:
+            @staticmethod
+            def getExistingDirectory(parent, title, directory):
+                return str(destination)
+
+        monkeypatch.setattr(fdd, 'QFileDialog', _FakeFileDialog)
+        dialog._group_cards[0]._on_group_move()
+        assert not a.path.exists()
+        assert a.path in {image.path for image in model.images}
+        assert dialog._pending_removed_paths == {a.path}
+
+        # "Scan" in the window: the fast path re-groups in memory (no
+        # task, no rescan) and the moved image stays out.
+        dialog.start_scan()
+        assert dialog._scanner is None
+        assert dialog._groups == []
+        assert dialog._pending_removed_paths == {a.path}
+
+        # The reload lands: a.png leaves the model, the stale pending
+        # entry heals, and the auto-regroup leaves the blank slate alone.
+        _simulate_reload(model, a.path.parent, removed=[a.path])
+        _land_model_change(dialog)
+        assert dialog._pending_removed_paths == set()
+        assert dialog._groups == []
+        assert dialog._group_cards == []
+
+    def test_model_change_landing_mid_scan_is_applied_when_the_scan_is_cancelled(
+            self, make_dialog, load_images):
+        # A model change that lands while a scan is in flight is refused
+        # (a regroup over a running scan's state is meaningless) and kept
+        # pending: a *cancelled* scan applies it over the last completed
+        # scan's state, so the shown groups follow the model.
+        model = load_images(lambda directory: _populate_two_pairs(directory))
+        dialog = make_dialog(model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+        assert len(dialog._groups) == 2
+        removed = next(image for image in model.images
+                       if image.path.name == 'p1.png')
+
+        # A second scan is in flight (a fake scanner stands in for the
+        # task — the test never starts a real one), and the refresh lands
+        # behind it.
+        class _FakeScanner:
+            generation = dialog._scan_generation
+            cancelled = True
+
+        dialog._scanner = _FakeScanner()
+        removed.path.unlink()
+        _simulate_reload(model, removed.path.parent, removed=[removed.path])
+        _land_model_change(dialog)
+        assert dialog._model_change_pending  # the regroup was refused
+        assert len(dialog._groups) == 2      # still the old results
+
+        # The scan is cancelled: the pending change is applied over the
+        # last completed scan's state, and the cancel notice stays the
+        # final status.
+        dialog._on_exact_scan_finished([], 0)
+
+        assert not dialog._model_change_pending
+        assert len(dialog._groups) == 1
+        assert {image.path for image in dialog._groups[0]} == {
+            image.path for image in model.images
+            if image.path.name.startswith('p2')}
+        assert dialog.scope_count_label.text() == '(3 images)'
+        assert dialog.status_label.text() == 'Scan cancelled.'
+
+    def test_model_change_landing_mid_scan_is_applied_when_the_scan_fails(
+            self, make_dialog, load_images):
+        # The same as the cancelled-scan case, but the scan fails (an
+        # uncaught worker exception): the pending model change is applied
+        # after the error message (the stubbed `QMessageBox.critical`
+        # returns at once), over the last completed scan's state.
+        model = load_images(lambda directory: _populate_two_pairs(directory))
+        dialog = make_dialog(model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+        removed = next(image for image in model.images
+                       if image.path.name == 'p1.png')
+
+        class _FakeScanner:
+            generation = dialog._scan_generation
+            cancelled = False
+
+        dialog._scanner = _FakeScanner()
+        removed.path.unlink()
+        _simulate_reload(model, removed.path.parent, removed=[removed.path])
+        _land_model_change(dialog)
+        assert dialog._model_change_pending  # the regroup was refused
+
+        dialog._on_scan_failed('boom')
+
+        assert not dialog._model_change_pending
+        assert len(dialog._groups) == 1
+        assert {image.path for image in dialog._groups[0]} == {
+            image.path for image in model.images
+            if image.path.name.startswith('p2')}
+        assert dialog.scope_count_label.text() == '(3 images)'
+
+
 # --- The destructive and other group actions ----------------------------------
 #
 # Delete (to the stubbed Recycle Bin), move (to a stubbed QFileDialog

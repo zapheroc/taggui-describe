@@ -1052,7 +1052,10 @@ class ModelUnloadTask(QRunnable):
 
 
 class AutoCaptioner(QDockWidget):
-    caption_generated = Signal(QModelIndex, str, list)
+    # Re-emitted from the captioning thread (same payload: the image's
+    # path, the caption, and the tags with the caption added); the main
+    # window re-resolves the image by path when it applies the result.
+    caption_generated = Signal(str, str, list)
     # Emitted when a captioning run starts or ends (the run ends on
     # `captioning_thread.finished`, which also fires on cancel). The main
     # window uses it to defer the All Tags view reset for the duration of

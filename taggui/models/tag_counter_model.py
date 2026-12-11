@@ -88,15 +88,17 @@ class TagCounterModel(QAbstractListModel):
                 Qt.ItemDataRole.UserRole)
             old_tags.append(old_tag)
             old_tags_count += old_tag_count
-        question = (f'Rename {old_tags_count} '
-                    f'{pluralize("instance", old_tags_count)} of ')
+        # The count is how many images use the selected tags (the
+        # per-image counts), so it names the images, not the instances.
+        question = 'Rename '
         if len(old_tags) < 10:
             quoted_tags = [f'"{tag}"' for tag in old_tags]
             question += (f'{pluralize("tag", len(old_tags))} '
                          f'{list_with_and(quoted_tags)} ')
         else:
             question += f'{len(old_tags)} tags '
-        question += f'to "{new_tag}"?'
+        question += (f'to "{new_tag}" on {old_tags_count} '
+                     f'{pluralize("image", old_tags_count)}?')
         reply = get_confirmation_dialog_reply(
             title=f'Rename {pluralize("Tag", len(old_tags))}',
             question=question)
@@ -107,9 +109,16 @@ class TagCounterModel(QAbstractListModel):
 
     @Slot()
     def count_tags(self, images: list[Image]):
+        # The count of a tag is how many of the loaded images use it —
+        # the same quantity the `tag:` filter counts in the Images pane:
+        # an image that stores the tag twice is still one image, so each
+        # image's tags are counted once each. `dict.fromkeys` dedupes
+        # case-sensitively (like the rest of the counter) while keeping
+        # the image's tag order, so `most_common_tags` ties still break
+        # in first-seen order.
         self.tag_counter.clear()
         for image in images:
-            self.tag_counter.update(image.tags)
+            self.tag_counter.update(dict.fromkeys(image.tags, 1))
         self.most_common_tags = self.tag_counter.most_common()
         self._notify_all_tags_view()
 
@@ -118,19 +127,21 @@ class TagCounterModel(QAbstractListModel):
         Update the tag counts for one image's tags changing (from
         `old_tags` to `new_tags`) without recounting every image. Used for
         the per-caption path, where a single image is updated and a full
-        recount would be O(all images x tags). Repeated tags are handled
-        per occurrence, exactly as `count_tags` does. `count > 0` rather
+        recount would be O(all images x tags). The image contributes one
+        count to each tag it has (see `count_tags`), so only the tags the
+        image gained or lost change the counter — a tag repeated on the
+        image is adjusted once, not per occurrence. `count > 0` rather
         than `count` on purpose: a tag the counter does not hold (a
         `Counter` returns 0 for it) would otherwise be stored with a count
         of -1, and `del` of a missing key is a no-op for `Counter`, so an
         out-of-sync counter recovers instead of drifting negative.
         """
-        for tag in old_tags:
+        for tag in set(old_tags) - set(new_tags):
             count = self.tag_counter[tag] - 1
             if count > 0:
                 self.tag_counter[tag] = count
             else:
                 del self.tag_counter[tag]
-        self.tag_counter.update(new_tags)
+        self.tag_counter.update(set(new_tags) - set(old_tags))
         self.most_common_tags = self.tag_counter.most_common()
         self._notify_all_tags_view()

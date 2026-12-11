@@ -2,10 +2,12 @@
 The All Tags counter (the Fix 2 / Fix 4 guard):
 
 - `TagCounterModel.count_tags`: counts over an image list,
-  `most_common_tags` ordering (count descending, ties in first-seen order)
+  `most_common_tags` ordering (count descending, ties in first-seen order);
+  the count is how many images use the tag (a tag repeated on one image
+  counts once — the same quantity the `tag:` filter counts)
 - `TagCounterModel.apply_tag_delta`: the incremental per-caption path —
   counts move without a full recount, a tag whose count hits 0 disappears,
-  repeated tags are handled per occurrence
+  a tag repeated on one image is adjusted per image, not per occurrence
 - the All Tags view reset: immediate when idle, *deferred* (and coalesced
   into a single `flush_view_reset`) while a captioning run is in flight
 - `setData` (inline rename): the confirmation dialog, the no-op cases and
@@ -40,12 +42,21 @@ class TestCountTags:
 
     def test_counts_and_most_common_ordering(self, qapp):
         model = TagCounterModel()
-        images = [_image(['a', 'b']), _image(['a']), _image(['c', 'c'])]
+        images = [_image(['a', 'b']), _image(['a']), _image(['c'])]
         model.count_tags(images)
-        assert model.tag_counter == Counter({'c': 2, 'a': 2, 'b': 1})
+        assert model.tag_counter == Counter({'a': 2, 'b': 1, 'c': 1})
         # Count descending, ties in first-seen order.
-        assert model.most_common_tags == [('a', 2), ('c', 2), ('b', 1)]
+        assert model.most_common_tags == [('a', 2), ('b', 1), ('c', 1)]
         assert model.rowCount() == 3
+
+    def test_a_repeated_tag_counts_once_per_image(self, qapp):
+        # The count is the number of images that use the tag — the same
+        # quantity the `tag:` filter counts (an image that stores the tag
+        # twice is still one image).
+        model = TagCounterModel()
+        model.count_tags([_image(['a', 'a']), _image(['a'])])
+        assert model.tag_counter == Counter({'a': 2})
+        assert model.most_common_tags == [('a', 2)]
 
     def test_recount_clears_the_previous_counts(self, qapp):
         model = TagCounterModel()
@@ -96,11 +107,17 @@ class TestApplyTagDelta:
         assert model.most_common_tags == []
         assert model.rowCount() == 0
 
-    def test_repeated_tags_are_handled_per_occurrence(self, qapp):
+    def test_a_repeated_tag_counts_once_per_image(self, qapp):
         model = self._model_with([_image(['a', 'a', 'b'])])
-        # An image that stored the tag twice loses both occurrences.
-        model.apply_tag_delta(['a', 'a', 'b'], ['a'])
-        assert model.tag_counter == Counter({'a': 1})
+        # The image stored 'a' twice: the counter holds one for it.
+        assert model.tag_counter == Counter({'a': 1, 'b': 1})
+        # Losing one of the two stored occurrences changes nothing (the
+        # image still uses the tag).
+        model.apply_tag_delta(['a', 'a', 'b'], ['a', 'b'])
+        assert model.tag_counter == Counter({'a': 1, 'b': 1})
+        # Losing the last occurrence drops the tag.
+        model.apply_tag_delta(['a', 'b'], ['b'])
+        assert model.tag_counter == Counter({'b': 1})
 
     def test_deltas_stack(self, qapp):
         model = self._model_with([_image(['a']), _image(['a'])])
@@ -236,7 +253,7 @@ class TestSetDataRename:
             lambda old_tags, new_tag: renames.append((old_tags, new_tag)))
         assert model.setData(model.index(0), 'gamma',
                              Qt.ItemDataRole.EditRole) is True
-        # The selected rows are 'alpha' (2 instances) and 'beta' (1).
+        # The selected rows are 'alpha' (2 images) and 'beta' (1).
         assert renames == [(['alpha', 'beta'], 'gamma')]
 
     def test_declined_rename_changes_nothing(self, qapp, monkeypatch,
@@ -268,10 +285,10 @@ class TestSetDataRename:
         title, question = recorded[0]
         # `pluralize` only adds the 's' — the count is not in the title.
         assert title == 'Rename Tags'
-        # The count is only part of the "instances" half of the question;
-        # the tag listing is just the pluralized word plus the names.
-        assert question == ('Rename 3 instances of tags "alpha" and "beta" '
-                            'to "gamma"?')
+        # The count is the number of images that use the tags (the
+        # per-image counts), at the end of the question.
+        assert question == ('Rename tags "alpha" and "beta" to "gamma" '
+                            'on 3 images?')
 
     def test_question_text_collapses_long_selections(self, qapp, monkeypatch,
                                                      stubbed_dialogs):
@@ -283,14 +300,14 @@ class TestSetDataRename:
 
         monkeypatch.setattr(tag_counter_model_module,
                             'get_confirmation_dialog_reply', confirm)
-        # 12 distinct tags, one instance each, all selected.
+        # 12 distinct tags, one image each, all selected.
         tags = [f'tag{i:02d}' for i in range(12)]
         model = self._model(qapp, [tags], list(range(12)))
         assert model.setData(model.index(0), 'gamma',
                              Qt.ItemDataRole.EditRole) is True
         # 10 or more selected tags: no per-tag listing.
         assert recorded[0][0] == 'Rename Tags'
-        assert recorded[0][1] == 'Rename 12 instances of 12 tags to "gamma"?'
+        assert recorded[0][1] == 'Rename 12 tags to "gamma" on 12 images?'
 
 
 # --- ProxyTagCounterModel ----------------------------------------------------------
@@ -331,12 +348,14 @@ class TestProxyTagCounterModel:
                 for row in range(3)] == ['a', 'bb', 'ccc']
 
     def test_sort_by_frequency(self, qapp):
-        model = self._model(qapp, [['ccc'], ['bb', 'bb'], ['a', 'a', 'a']])
+        # a is on 3 images, x on 2, y on 1 — the order is by count, not
+        # by name.
+        model = self._model(qapp, [['a'], ['a', 'x'], ['a', 'x', 'y']])
         proxy = ProxyTagCounterModel(model)
         proxy.sort_by = AllTagsSortBy.FREQUENCY
         proxy.sort(0, Qt.SortOrder.AscendingOrder)
         assert [proxy.index(row, 0).data(Qt.ItemDataRole.EditRole)
-                for row in range(3)] == ['ccc', 'bb', 'a']
+                for row in range(3)] == ['y', 'x', 'a']
 
     def test_sort_by_length(self, qapp):
         model = self._model(qapp, [['ccc'], ['bb', 'bb'], ['a', 'a', 'a']])
