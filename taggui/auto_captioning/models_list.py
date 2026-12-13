@@ -2,7 +2,8 @@ import importlib
 
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
 from auto_captioning.settings_group import (LLAMA_GROUPS, PIXAI_TAGGER_GROUPS,
-                                            SettingGroup, TRANSFORMERS_GROUPS,
+                                            QWEN38_GROUPS, SettingGroup,
+                                            TRANSFORMERS_GROUPS,
                                             WD_TAGGER_GROUPS)
 
 # The model classes are deliberately *not* imported at module level. Importing
@@ -183,6 +184,6 @@ def get_setting_groups(model_id: str) -> set[SettingGroup]:
     if 'gemma-4-31b' in lowercase_model_id:
         return LLAMA_GROUPS
     if 'qwen3.8' in lowercase_model_id:
-        return LLAMA_GROUPS
+        return QWEN38_GROUPS
     # Unknown models default to the generic transformers backend.
     return TRANSFORMERS_GROUPS

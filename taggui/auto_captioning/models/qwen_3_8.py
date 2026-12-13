@@ -1,8 +1,23 @@
 from auto_captioning.llama_captioning_model import LlamaCaptioningModel
+from auto_captioning.settings_group import QWEN38_GROUPS, SettingGroup
 
 
 class Qwen38(LlamaCaptioningModel):
     """Qwen 3.8 27B uncensored (HauhauCS Aggressive) image captioning model."""
+
+    # The Qwen 3.8 chat template takes a `reasoning_effort` variable
+    # (`xhigh` / `medium` / `low`, read while thinking is on).
+    supports_reasoning_effort = True
+
+    # With thinking on the model writes its reasoning block, then the
+    # caption; the token that closes the block is rendered as literal
+    # text in the completion, so `generate_caption` keeps only the text
+    # after its last occurrence.
+    thinking_end_token = '</think>'
+
+    @classmethod
+    def get_setting_groups(cls) -> set[SettingGroup]:
+        return QWEN38_GROUPS
 
     @staticmethod
     def get_default_prompt() -> str:
@@ -19,10 +34,3 @@ class Qwen38(LlamaCaptioningModel):
     @staticmethod
     def get_vision_file_name() -> str:
         return 'mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf'
-
-    @staticmethod
-    def get_template_variables() -> dict:
-        # Qwen 3.8 is a thinking model: its chat template injects reasoning
-        # instructions and opens a thinking block by default. Disable
-        # thinking so the response is the caption only.
-        return {'enable_thinking': False}

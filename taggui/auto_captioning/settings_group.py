@@ -26,6 +26,15 @@ class SettingGroup(Enum):
     TOP_P = ("Top-p", True)
     REPETITION_PENALTY = ("Repetition penalty", True)
     NO_REPEAT_NGRAM = ("No-repeat n-gram size", True)
+    # The llama.cpp model-load settings (see `auto_captioning/llama_settings.py`).
+    N_CTX = ("Context size", True)
+    GPU_LAYERS = ("GPU layers", True)
+    KV_CACHE_TYPE = ("KV cache type", True)
+    # The llama.cpp thinking settings. The checkbox is a basic row (it
+    # controls the caption itself); the reasoning-effort row is shown for
+    # the Qwen 3.8 only, whose template takes an effort variable.
+    ENABLE_THINKING = ("Enable thinking", False)
+    REASONING_EFFORT = ("Reasoning effort", False)
     GPU_INDEX = ("GPU index", True)
     # Shared tagger options (show probabilities, maximum tags, tags to
     # exclude), used by both the WD Tagger and the PixAI Tagger.
@@ -93,5 +102,15 @@ LLAMA_GROUPS: set[SettingGroup] = SHARED_GROUPS | {
     SettingGroup.TOP_K,
     SettingGroup.TOP_P,
     SettingGroup.REPETITION_PENALTY,
+    SettingGroup.N_CTX,
+    SettingGroup.GPU_LAYERS,
+    SettingGroup.KV_CACHE_TYPE,
+    SettingGroup.ENABLE_THINKING,
+}
+
+# The Qwen 3.8 adds the reasoning-effort row: its chat template takes a
+# `reasoning_effort` variable (the Gemma 4's does not).
+QWEN38_GROUPS: set[SettingGroup] = LLAMA_GROUPS | {
+    SettingGroup.REASONING_EFFORT,
 }
 

@@ -170,6 +170,31 @@ class TestConfigSignature:
             {**BASE_SETTINGS, 'load_in_4_bit': True}) != base
         assert _config_signature({**BASE_SETTINGS, 'gpu_index': 1}) != base
 
+    def test_the_llama_model_load_settings_change_the_signature(self):
+        # They are `Llama` constructor arguments, so an already-loaded
+        # model cannot pick them up.
+        base = _config_signature(BASE_SETTINGS)
+        for key, value in (('n_ctx', 8192), ('n_gpu_layers', 12),
+                           ('kv_cache_type', 'Q8_0')):
+            assert _config_signature({
+                **BASE_SETTINGS, 'llama_settings': {key: value}}) != base
+
+    def test_the_llama_thinking_settings_do_not_change_the_signature(self):
+        # The thinking settings are chat-template variables the worker
+        # updates in place on the reuse path — no process restart.
+        assert _config_signature({
+            **BASE_SETTINGS,
+            'llama_settings': {'enable_thinking': True,
+                               'reasoning_effort': 'medium'}}) == \
+            _config_signature(BASE_SETTINGS)
+
+    def test_a_missing_llama_section_counts_as_unset(self):
+        assert _config_signature({
+            **BASE_SETTINGS, 'llama_settings': None}) == \
+            ('owner/model', 'CPU', False, 0, None, None, None)
+        assert _config_signature(BASE_SETTINGS) == \
+            ('owner/model', 'CPU', False, 0, None, None, None)
+
 
 # --- ensure_model / reuse ---------------------------------------------------------
 
