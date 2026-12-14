@@ -102,6 +102,16 @@ class TestApplyTagDelta:
         model.apply_tag_delta(['a', 'a', 'b'], ['a'])
         assert model.tag_counter == Counter({'a': 1})
 
+    def test_an_out_of_sync_counter_recovers(self, qapp):
+        # The image's tags are not in the counter (an out-of-sync state):
+        # the delta skips them instead of storing -1 or raising KeyError
+        # on the `del` of a missing key, and the update restores the tag.
+        model = self._model_with([_image(['a'])])
+        model.tag_counter.clear()
+        model.apply_tag_delta(['a', 'a'], ['a'])
+        assert model.tag_counter == Counter({'a': 1})
+        assert model.most_common_tags == [('a', 1)]
+
     def test_deltas_stack(self, qapp):
         model = self._model_with([_image(['a']), _image(['a'])])
         model.apply_tag_delta(['a'], ['b'])

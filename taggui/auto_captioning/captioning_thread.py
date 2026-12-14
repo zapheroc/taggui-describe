@@ -31,20 +31,48 @@ def add_caption_to_tags(tags: list[str], caption: str,
     if not caption:
         return tags
     tag_separator = get_tag_separator()
-    new_tags = caption.split(tag_separator)
-    # Make a copy of the tags so that the tags in the image list model are not
-    # modified.
+    # The caption's tags, cleaned: whitespace-only pieces are dropped and
+    # duplicates removed case-insensitively (the first occurrence wins, so
+    # its letter case is kept) — the same rule as the Image Tags pane and
+    # `ImageListModel.add_tags_per_image`: an image must never store the
+    # same tag twice, whatever the path that added it.
+    seen: set[str] = set()
+    new_tags: list[str] = []
+    for tag in caption.split(tag_separator):
+        tag = tag.strip()
+        if not tag:
+            continue
+        folded = tag.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        new_tags.append(tag)
+    # Make a copy of the tags so that the tags in the image list model are
+    # not modified.
     tags = tags.copy()
     if caption_position == CaptionPosition.BEFORE_FIRST_TAG:
-        tags[:0] = new_tags
+        # The caption's tags go in front, skipping ones the image already
+        # has (case-insensitively).
+        existing = {tag.casefold() for tag in tags}
+        tags[:0] = [tag for tag in new_tags
+                    if tag.casefold() not in existing]
     elif caption_position == CaptionPosition.AFTER_LAST_TAG:
-        tags.extend(new_tags)
+        existing = {tag.casefold() for tag in tags}
+        tags.extend(tag for tag in new_tags if tag.casefold() not in existing)
     elif caption_position == CaptionPosition.OVERWRITE_FIRST_TAG:
         if tags:
-            tags[:1] = new_tags
+            # The first tag is replaced, so a caption tag equal to it is
+            # simply kept; the remaining tags are still deduped against.
+            remaining = tags[1:]
+            existing = {tag.casefold() for tag in remaining}
+            kept = [tag for tag in new_tags
+                    if tag.casefold() not in existing]
+            tags[:] = kept + remaining
         else:
             tags = new_tags
     elif caption_position == CaptionPosition.OVERWRITE_ALL_TAGS:
+        # The whole list is replaced, so only the caption's own dedup
+        # applies.
         tags = new_tags
     return tags
 
@@ -68,10 +96,12 @@ def format_duration(seconds: float) -> str:
 class CaptioningThread(QThread):
     text_outputted = Signal(str)
     clear_console_text_edit_requested = Signal()
-    # The image index, the caption, and the tags with the caption added. The
-    # third parameter must be declared as `list` instead of `list[str]` for it
-    # to work.
-    caption_generated = Signal(QModelIndex, str, list)
+    # The image's path, the caption, and the tags with the caption added.
+    # The path — not an index — is the image's identity: the list can shift
+    # between the emission (worker thread) and the handler (GUI thread), and
+    # the handler re-resolves the row by path. The third parameter must be
+    # declared as `list` instead of `list[str]` for it to work.
+    caption_generated = Signal(str, str, list)
     progress_bar_update_requested = Signal(int)
 
     def __init__(self, parent, image_list_model: ImageListModel,
@@ -80,7 +110,16 @@ class CaptioningThread(QThread):
                  models_directory_path: Path | None):
         super().__init__(parent)
         self.image_list_model = image_list_model
-        self.selected_image_indices = selected_image_indices
+        # The selection's images, by path — captured here, on the GUI
+        # thread and before the run starts, while the indices are
+        # guaranteed fresh. The model list can shift while the run is in
+        # flight (the user's deletes, a "Sort by" re-sort, a refresh that
+        # re-applies the sort), and an index captured here would then read
+        # and write the wrong image — or no image at all: the thread
+        # re-resolves each image by path at iteration time.
+        self.image_paths = [
+            image_list_model.data(image_index, Qt.ItemDataRole.UserRole).path
+            for image_index in selected_image_indices]
         self.caption_settings = caption_settings
         self.tag_separator = tag_separator
         self.models_directory_path = models_directory_path
@@ -112,18 +151,29 @@ class CaptioningThread(QThread):
             on_load_error=on_load_error)
         if not loaded or self.is_canceled:
             return
-        selected_image_count = len(self.selected_image_indices)
+        selected_image_count = len(self.image_paths)
         are_multiple_images_selected = selected_image_count > 1
         captioning_start_datetime = datetime.now()
         caption_position = self.caption_settings['caption_position']
-        for i, image_index in enumerate(self.selected_image_indices):
+        for i, image_path in enumerate(self.image_paths):
             start_time = perf_counter()
             if self.is_canceled:
                 return
-            image = self.image_list_model.data(image_index, Qt.ItemDataRole.UserRole)
+            # Re-resolve the image at iteration time: the list may have
+            # shifted since the paths were captured.
+            row = self.image_list_model.path_to_row(image_path)
+            if row is None:
+                # The image is no longer in the list (a delete, or a
+                # directory reload without it): nothing to caption here, and
+                # skipping it must not abort the run.
+                print(f'Skipping {image_path.name}: the image is no longer '
+                      f'in the list.')
+                continue
+            image = self.image_list_model.data(
+                self.image_list_model.index(row, 0), Qt.ItemDataRole.UserRole)
             # Maybe prompt/caption settings to the payload to update whatever settings are needed?
             payload = {
-                'path': str(image.path),
+                'path': str(image_path),
                 'tags': list(image.tags),
                 'description': getattr(image, 'description', ''),
             }
@@ -137,22 +187,22 @@ class CaptioningThread(QThread):
                         # `ModelSubprocessManager.cancel()` terminated the
                         # worker to stop an in-flight generation. That is the
                         # expected outcome of a cancel, not an error.
-                        print(f'Canceled captioning of {image.path.name}.')
+                        print(f'Canceled captioning of {image_path.name}.')
                         return
                     print(f'Aborting captioning: {str(exception)}')
                     self.is_error = True
                     return
-                print(f'Skipping {image.path.name} due to error: {str(exception)}')
+                print(f'Skipping {image_path.name} due to error: {str(exception)}')
                 continue
             if caption_position != CaptionPosition.DO_NOT_ADD:
                 tags = add_caption_to_tags(image.tags, caption, caption_position)
                 description = add_caption_to_description(image.description, caption, caption_position)
-                self.caption_generated.emit(image_index, description, tags)
+                self.caption_generated.emit(str(image_path), description, tags)
             if are_multiple_images_selected:
                 self.progress_bar_update_requested.emit(i + 1)
             if console_output_caption is None:
                 console_output_caption = caption
-            print(f'{image.path.name} ({perf_counter() - start_time:.1f} s):\n'
+            print(f'{image_path.name} ({perf_counter() - start_time:.1f} s):\n'
                   f'{console_output_caption}')
         if are_multiple_images_selected:
             captioning_end_datetime = datetime.now()

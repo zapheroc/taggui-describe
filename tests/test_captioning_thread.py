@@ -6,6 +6,9 @@
 - the per-image loop order and the payload (`path`, `tags`, `description`)
 - `caption_generated` payloads per `caption_position` (cross-checked
   against `add_caption_to_tags` / `add_caption_to_description`)
+- the selection is resolved by path: an image deleted from the list during
+  the run is skipped (never aborting the run), and shifted rows are
+  followed to the image's new position
 - `progress_bar_update_requested` only for multi-image runs
 - the error paths: a per-image error skips the image (the worker is still
   alive), a dead worker stops the whole run, and a dead worker *with*
@@ -20,7 +23,10 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QAbstractListModel, QObject, Qt
 
-from auto_captioning.captioning_thread import CaptioningThread
+from auto_captioning.captioning_thread import (
+    CaptioningThread,
+    add_caption_to_tags,
+)
 from utils.enums import CaptionPosition
 from utils.image import Image
 
@@ -50,10 +56,11 @@ def _settings(position: CaptionPosition =
 
 
 class _FakeImageModel(QAbstractListModel):
-    """Duck for `ImageListModel`: the thread only ever calls
-    `data(index, Qt.ItemDataRole.UserRole)`. A real `QAbstractListModel`
-    because PySide6 exposes no public `QModelIndex` constructor — the
-    thread's indices must come from a model's `index()`."""
+    """Duck for `ImageListModel`: the thread calls
+    `data(index, Qt.ItemDataRole.UserRole)` and `path_to_row(path)`. A real
+    `QAbstractListModel` because PySide6 exposes no public `QModelIndex`
+    constructor — the thread's indices must come from a model's
+    `index()`."""
 
     def __init__(self, images: list[Image]):
         super().__init__()
@@ -64,6 +71,14 @@ class _FakeImageModel(QAbstractListModel):
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         return self.images[index.row()]
+
+    def path_to_row(self, path):
+        # Resolved against the current list: the row-shift tests delete
+        # images from `self.images` after the selection was captured.
+        for row, image in enumerate(self.images):
+            if image.path == path:
+                return row
+        return None
 
 
 class _FakeManager:
@@ -147,8 +162,8 @@ class TestRunCaptioning:
         thread = _thread(images, manager)
         generated = []
         thread.caption_generated.connect(
-            lambda index, description, tags:
-            generated.append((index.row(), description, tags)))
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
         thread.run_captioning()
         assert manager.caption_calls == [
             {'path': '/x/a.png', 'tags': ['a'], 'description': 'd1'},
@@ -158,7 +173,8 @@ class TestRunCaptioning:
         # payload that was already sent to the worker.
         assert manager.caption_calls[0]['tags'] is not images[0].tags
         assert len(generated) == 2
-        assert [entry[0] for entry in generated] == [0, 1]
+        assert [entry[0] for entry in generated] == [
+            '/x/a.png', '/x/b.png']
 
     def test_default_caption_and_console_output(self, qapp):
         # The fake answers with ('a caption', None) for unknown paths; the
@@ -168,16 +184,16 @@ class TestRunCaptioning:
         thread = _thread(_images(), manager)
         generated = []
         thread.caption_generated.connect(
-            lambda index, description, tags:
-            generated.append((index.row(), description, tags)))
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
         thread.run_captioning()
-        # The signal is typed `Signal(QModelIndex, str, list)`: a `None`
+        # The signal is typed `Signal(str, str, list)`: a `None`
         # description is delivered as `''` (the C++ `QString` conversion).
         # The app's handler branches on truthiness, so the two are
         # equivalent to it.
         assert generated == [
-            (0, '', ['a caption', 'a']),
-            (1, '', ['a caption', 'b']),
+            ('/x/a.png', '', ['a caption', 'a']),
+            ('/x/b.png', '', ['a caption', 'b']),
         ]
 
     def test_caption_positions(self, qapp):
@@ -200,7 +216,7 @@ class TestRunCaptioning:
                              _settings(position))
             generated = []
             thread.caption_generated.connect(
-                lambda index, description, tags:
+                lambda path, description, tags:
                 generated.append((description, tags)))
             thread.run_captioning()
             assert generated == [(description, tags)], position
@@ -211,8 +227,8 @@ class TestRunCaptioning:
                          _settings(CaptionPosition.DO_NOT_ADD))
         generated = []
         thread.caption_generated.connect(
-            lambda index, description, tags:
-            generated.append((index.row(), description, tags)))
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
         thread.run_captioning()
         # Both images were captioned by the worker...
         assert [call['path'] for call in manager.caption_calls] == [
@@ -256,14 +272,14 @@ class TestErrorPaths:
         thread = _thread(_images(), manager)
         generated = []
         thread.caption_generated.connect(
-            lambda index, description, tags:
-            generated.append((index.row(), description, tags)))
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
         thread.run_captioning()
         # The worker is still alive: the run continues with the next image.
         assert thread.is_error is False
         assert [call['path'] for call in manager.caption_calls] == [
             '/x/a.png', '/x/b.png']
-        assert generated == [(1, '', ['a caption', 'b'])]
+        assert generated == [('/x/b.png', '', ['a caption', 'b'])]
 
     def test_a_dead_worker_stops_the_run_with_an_error(self, qapp):
         manager = _FakeManager()
@@ -272,8 +288,8 @@ class TestErrorPaths:
         thread = _thread(_images(), manager)
         generated = []
         thread.caption_generated.connect(
-            lambda index, description, tags:
-            generated.append((index.row(), description, tags)))
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
         thread.run_captioning()
         assert thread.is_error is True
         # The run stopped at the first image.
@@ -303,13 +319,13 @@ class TestErrorPaths:
         thread = _thread(_images(), manager)
         generated = []
         thread.caption_generated.connect(
-            lambda index, description, tags:
-            generated.append((index.row(), description, tags)))
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
         thread.run_captioning()
         assert thread.is_error is False
         assert [call['path'] for call in manager.caption_calls] == [
             '/x/a.png']
-        assert [entry[0] for entry in generated] == [0]
+        assert [entry[0] for entry in generated] == ['/x/a.png']
 
     def test_a_failed_load_sets_the_error_flag(self, qapp):
         manager = _FakeManager()
@@ -337,3 +353,122 @@ class TestErrorPaths:
         with pytest.raises(ValueError, match='kaboom'):
             thread.run()
         assert thread.is_error is True
+
+
+# --- the caption's tags must not duplicate the image's tags --------------------------
+
+
+class TestCaptionTagDedup:
+    """`add_caption_to_tags` must not store a tag the image already has:
+    the Image Tags pane rejects such additions with feedback
+    (`ImageTagsEditor.add_tag`), and `ImageListModel.add_tags_per_image`
+    skips them (case-insensitively) — the caption path, which adds model
+    output back to an image that is usually already tagged, must follow
+    the same rule. Otherwise a re-caption stores the same tag twice on
+    one image, and the All Tags count (how many images use the tag)
+    diverges from the `tag:` filter, which counts images."""
+
+    def test_existing_tags_are_not_added_again(self, qapp):
+        # The caption repeats one of the image's tags, in any letter case.
+        assert add_caption_to_tags(
+            ['cat'], 'cat, dog', CaptionPosition.AFTER_LAST_TAG) == \
+            ['cat', 'dog']
+        assert add_caption_to_tags(
+            ['cat'], 'Cat, dog', CaptionPosition.BEFORE_FIRST_TAG) == \
+            ['dog', 'cat']
+
+    def test_the_caption_dedupes_its_own_tags(self, qapp):
+        assert add_caption_to_tags(
+            [], 'cat, cat, dog', CaptionPosition.OVERWRITE_ALL_TAGS) == \
+            ['cat', 'dog']
+        # First occurrence wins (its letter case is kept).
+        assert add_caption_to_tags(
+            [], 'Cat, cat', CaptionPosition.OVERWRITE_ALL_TAGS) == ['Cat']
+
+    def test_overwrite_first_tag_dedupes_against_the_remaining_tags(
+            self, qapp):
+        # The replaced first tag comes back through the caption, and the
+        # caption repeats a tag further down the list: neither is stored
+        # twice.
+        assert add_caption_to_tags(
+            ['cat', 'dog'], 'cat, mouse',
+            CaptionPosition.OVERWRITE_FIRST_TAG) == ['cat', 'mouse', 'dog']
+        assert add_caption_to_tags(
+            ['cat', 'dog'], 'dog, mouse',
+            CaptionPosition.OVERWRITE_FIRST_TAG) == ['mouse', 'dog']
+
+    def test_whitespace_only_tags_are_dropped(self, qapp):
+        assert add_caption_to_tags(
+            ['x'], 'a, ,  , b', CaptionPosition.AFTER_LAST_TAG) == \
+            ['x', 'a', 'b']
+
+    def test_an_empty_caption_changes_nothing(self, qapp):
+        assert add_caption_to_tags(
+            ['cat'], '', CaptionPosition.AFTER_LAST_TAG) == ['cat']
+        assert add_caption_to_tags(
+            [], '   ', CaptionPosition.AFTER_LAST_TAG) == []
+
+
+# --- a run whose model list shifts (deletes during the run) ---------------------------
+
+
+class TestRowShiftsDuringTheRun:
+    """The selection is captured when the run starts. While the run is in
+    flight the model list can shift (the user's deletions, a "Sort by"
+    re-sort, a refresh that re-applies the sort): the thread must then
+    read and write the right images, which it does by resolving each
+    image by its path instead of the captured index (an out-of-range
+    index reads `None` from `ImageListModel.data` and used to abort the
+    whole run; a shifted one used to caption the wrong image)."""
+
+    def _thread_with(self, images, manager):
+        parent = QObject()
+        parent.model_manager = manager
+        model = _FakeImageModel(images)
+        thread = CaptioningThread(
+            parent, model,
+            [model.index(row, 0) for row in range(len(images))],
+            _settings(), ', ', Path('/models'))
+        thread._test_parent = parent
+        return thread
+
+    def test_a_removed_image_is_skipped_and_the_run_continues(self, qapp):
+        manager = _FakeManager()
+        images = _images()
+        thread = self._thread_with(images, manager)
+        generated = []
+        thread.caption_generated.connect(
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
+        # The first image is deleted from the model after the selection
+        # was captured: the thread must neither read nor write it.
+        del images[0]
+        thread.run_captioning()
+        assert thread.is_error is False
+        assert [call['path'] for call in manager.caption_calls] == [
+            '/x/b.png']
+        assert generated == [('/x/b.png', '', ['a caption', 'b'])]
+
+    def test_shifted_rows_are_captioned_from_their_new_positions(self, qapp):
+        manager = _FakeManager()
+        images = [_image('a.png', ['a'], 'd1'),
+                  _image('b.png', ['b'], 'd2'),
+                  _image('c.png', ['c'], 'd3')]
+        thread = self._thread_with(images, manager)
+        generated = []
+        thread.caption_generated.connect(
+            lambda path, description, tags:
+            generated.append((path, tags)))
+        # 'b.png' is deleted after the selection was captured: 'c.png'
+        # moves from row 2 to row 1, and the index the thread captured
+        # for it is out of range.
+        images.remove(images[1])
+        thread.run_captioning()
+        assert thread.is_error is False
+        # Each surviving image is captioned from its own (shifted) row
+        # with its own tags.
+        assert [call['path'] for call in manager.caption_calls] == [
+            '/x/a.png', '/x/c.png']
+        assert generated == [
+            ('/x/a.png', ['a caption', 'a']),
+            ('/x/c.png', ['a caption', 'c'])]
