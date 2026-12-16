@@ -4133,8 +4133,10 @@ class _PreviewDialog(QDialog):
             own_keys.append(sequence.toString())
             if slot is not None:
                 QShortcut(sequence, self).activated.connect(slot)
-        # The main window's zoom keys (hard-coded in MainWindow) work here
-        # too. A key is never bound twice, since Qt ignores a key that two
+        # The main window's zoom/reset keys (user-configurable via the
+        # `ShortcutManager`, but parented to the main window) do not reach this
+        # separate top-level window, so the dialog binds its own copies of
+        # them. A key is never bound twice, since Qt ignores a key that two
         # shortcuts share.
         for sequence, slot in (
                 (QKeySequence('Ctrl+0'), self.viewer.reset_view),

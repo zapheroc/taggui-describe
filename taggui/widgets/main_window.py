@@ -3,12 +3,11 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import (QEventLoop, QItemSelection, QItemSelectionModel,
-                            QKeyCombination, QModelIndex, QObject, QPoint,
-                            QRunnable, QUrl, Qt, QThreadPool, Signal, Slot,
-                            QTimer)
+                            QModelIndex, QObject, QPoint, QRunnable, QUrl, Qt,
+                            QThreadPool, Signal, Slot, QTimer)
 from PySide6.QtGui import (QAction, QCloseEvent, QDesktopServices, QIcon,
-                           QFont, QKeySequence, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog,
+                           QFont, QPixmap)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog,
                                QLabel, QMainWindow, QMenu, QMessageBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 from utils.clip_tokenizer import ClipTokenizer
@@ -16,6 +15,7 @@ from utils.clip_tokenizer import ClipTokenizer
 from dialogs.batch_reorder_tags_dialog import BatchReorderTagsDialog
 from dialogs.export_images_dialog import ExportImagesDialog
 from dialogs.find_and_replace_dialog import FindAndReplaceDialog
+from dialogs.keyboard_shortcuts_dialog import KeyboardShortcutsDialog
 from dialogs.settings_dialog import SettingsDialog
 from models.image_list_model import (ImageListModel, RefreshScanner,
                                      get_image_suffixes)
@@ -29,6 +29,7 @@ from utils.big_widgets import BigPushButton
 from utils.image import Image
 from utils.key_press_forwarder import KeyPressForwarder
 from utils.settings import DEFAULT_SETTINGS, get_settings, get_tag_separator
+from utils.shortcut_manager import ShortcutManager
 from utils.shortcut_remover import ShortcutRemover
 from utils.utils import (get_resource_path, pluralize,
                          restart_application)
@@ -220,6 +221,11 @@ class MainWindow(QMainWindow):
         self.toggle_all_tags_editor_action = QAction('All Tags', parent=self)
         self.toggle_auto_captioner_action = QAction('Auto-Captioner',
                                                     parent=self)
+        # The central keyboard-shortcut bindings (utils/shortcut_manager.py):
+        # created before `create_menus` so every menu action can register with
+        # it; the bindings are registered and applied in `setup_shortcuts`
+        # below.
+        self.shortcut_manager = ShortcutManager(self)
         self.create_menus()
 
         self.image_list_selection_model = (self.image_list.list_view
@@ -237,85 +243,23 @@ class MainWindow(QMainWindow):
                              Qt.Key.Key_PageDown, Qt.Key.Key_Home,
                              Qt.Key.Key_End))
         self.installEventFilter(key_press_forwarder)
-        # Remove the Ctrl+Z shortcut from text input boxes to prevent it from
-        # conflicting with the undo action.
-        ctrl_z = QKeyCombination(Qt.KeyboardModifier.ControlModifier,
-                                 key=Qt.Key.Key_Z)
-        ctrl_y = QKeyCombination(Qt.KeyboardModifier.ControlModifier,
-                                 key=Qt.Key.Key_Y)
-        shortcut_remover = ShortcutRemover(parent=self,
-                                           shortcuts=(ctrl_z, ctrl_y))
-        self.image_list.filter_line_edit.installEventFilter(shortcut_remover)
+        # Remove the configured Undo/Redo keys from text input boxes so they
+        # do not conflict with the undo/redo actions. The keys stripped follow
+        # the configured bindings: `_on_shortcuts_applied` keeps this in sync
+        # after every shortcut change (a bare key, e.g. Backspace, must keep
+        # editing the text, so only Ctrl/Alt/Meta combinations are stripped).
+        self._text_box_shortcut_remover = ShortcutRemover(parent=self,
+                                                           shortcuts=())
+        self.image_list.filter_line_edit.installEventFilter(
+            self._text_box_shortcut_remover)
         self.image_tags_editor.tag_input_box.installEventFilter(
-            shortcut_remover)
+            self._text_box_shortcut_remover)
         self.all_tags_editor.filter_line_edit.installEventFilter(
-            shortcut_remover)
-        # Set keyboard shortcuts.
-        focus_filter_images_box_shortcut = QShortcut(
-            QKeySequence('Alt+F'), self)
-        focus_filter_images_box_shortcut.activated.connect(
-            self.image_list.raise_)
-        focus_filter_images_box_shortcut.activated.connect(
-            self.image_list.filter_line_edit.setFocus)
-        focus_add_tag_box_shortcut = QShortcut(QKeySequence('Alt+A'), self)
-        focus_add_tag_box_shortcut.activated.connect(
-            self.image_tags_editor.raise_)
-        focus_add_tag_box_shortcut.activated.connect(
-            self.image_tags_editor.tag_input_box.setFocus)
-        # In the grouped (grid) view the single-image tag list is hidden, so
-        # use focus_tags_list to reach the right list in either mode.
-        focus_image_tags_list_shortcut = QShortcut(QKeySequence('Alt+I'), self)
-        focus_image_tags_list_shortcut.activated.connect(
-            self.image_tags_editor.focus_tags_list)
-        focus_search_tags_box_shortcut = QShortcut(QKeySequence('Alt+S'), self)
-        focus_search_tags_box_shortcut.activated.connect(
-            self.all_tags_editor.raise_)
-        focus_search_tags_box_shortcut.activated.connect(
-            self.all_tags_editor.filter_line_edit.setFocus)
-        focus_caption_button_shortcut = QShortcut(QKeySequence('Alt+C'), self)
-        focus_caption_button_shortcut.activated.connect(
-            self.auto_captioner.raise_)
-        focus_caption_button_shortcut.activated.connect(
-            self.auto_captioner.start_cancel_button.setFocus)
-        go_to_previous_image_shortcut = QShortcut(QKeySequence('Ctrl+Up'),
-                                                  self)
-        go_to_previous_image_shortcut.activated.connect(
-            self.image_list.go_to_previous_image)
-        go_to_next_image_shortcut = QShortcut(QKeySequence('Ctrl+Down'), self)
-        go_to_next_image_shortcut.activated.connect(
-            self.image_list.go_to_next_image)
-        jump_to_first_untagged_image_shortcut = QShortcut(
-            QKeySequence('Ctrl+J'), self)
-        jump_to_first_untagged_image_shortcut.activated.connect(
-            self.image_list.jump_to_first_untagged_image)
-        # Zoom and pan shortcuts for the preview (single image or grid).
-        self.reset_image_zoom_shortcut = QShortcut(
-            QKeySequence('Ctrl+0'), self)
-        self.reset_image_zoom_shortcut.activated.connect(
-            self.image_viewer.reset_view)
-        # `+` is the shifted `=` key, so register both `Ctrl++` and `Ctrl+=`
-        # for zoom in; otherwise the user must hold Shift to zoom in.
-        self.zoom_in_shortcut = QShortcut(QKeySequence('Ctrl++'), self)
-        self.zoom_in_shortcut.setKeys([QKeySequence('Ctrl++'),
-                                       QKeySequence('Ctrl+=')])
-        self.zoom_in_shortcut.activated.connect(self.image_viewer.zoom_in)
-        self.zoom_out_shortcut = QShortcut(QKeySequence('Ctrl+-'), self)
-        self.zoom_out_shortcut.activated.connect(self.image_viewer.zoom_out)
-        self.pan_image_left_shortcut = QShortcut(
-            QKeySequence('Alt+Left'), self)
-        self.pan_image_left_shortcut.activated.connect(
-            self.image_viewer.pan_left)
-        self.pan_image_right_shortcut = QShortcut(
-            QKeySequence('Alt+Right'), self)
-        self.pan_image_right_shortcut.activated.connect(
-            self.image_viewer.pan_right)
-        self.pan_image_up_shortcut = QShortcut(QKeySequence('Alt+Up'), self)
-        self.pan_image_up_shortcut.activated.connect(
-            self.image_viewer.pan_up)
-        self.pan_image_down_shortcut = QShortcut(
-            QKeySequence('Alt+Down'), self)
-        self.pan_image_down_shortcut.activated.connect(
-            self.image_viewer.pan_down)
+            self._text_box_shortcut_remover)
+        # Follow every shortcut change. Connected before `setup_shortcuts`
+        # applies, so the first apply already routes through it.
+        self.shortcut_manager.applied.connect(self._on_shortcuts_applied)
+        self.setup_shortcuts()
         self.restore()
         # Show the window once the first image has been rendered.  Fires via
         # image_viewer.first_image_rendered after the initial pixmap.scaled()
@@ -573,7 +517,24 @@ class MainWindow(QMainWindow):
                 settings_dialog, new_mode))
         settings_dialog.database_changed_requested.connect(
             self.on_database_changed)
+        settings_dialog.keyboard_shortcuts_requested.connect(
+            self.show_keyboard_shortcuts_dialog)
         settings_dialog.exec()
+
+    @Slot()
+    def show_keyboard_shortcuts_dialog(self):
+        """Open the Keyboard Shortcuts bindings page. Saving persists the
+        bindings through the manager, which applies them live (no restart):
+        the `applied` signal keeps the text-box remover and the menu in sync.
+        """
+        keyboard_shortcuts_dialog = KeyboardShortcutsDialog(
+            parent=self,
+            shortcut_specs=self.shortcut_manager.specs(),
+            configured_shortcuts=self.shortcut_manager.resolved())
+        if keyboard_shortcuts_dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.shortcut_manager.save(
+            keyboard_shortcuts_dialog.get_shortcut_values())
 
     @Slot()
     def refresh_image_list_resolution_badge_style(self):
@@ -1024,53 +985,59 @@ class MainWindow(QMainWindow):
         menu_bar = self.menuBar()
 
         file_menu = menu_bar.addMenu('File')
-        load_directory_action = QAction('Load Directory...', parent=self)
-        load_directory_action.setShortcut(QKeySequence('Ctrl+L'))
-        load_directory_action.triggered.connect(self.select_and_load_directory)
-        file_menu.addAction(load_directory_action)
-        self.reload_directory_action.setShortcuts(
-            [QKeySequence('Ctrl+Shift+L'), QKeySequence('F5')])
+        self.load_directory_action = QAction('Load Directory...', parent=self)
+        self.shortcut_manager.register_action('load_directory',
+                                              self.load_directory_action)
+        self.load_directory_action.triggered.connect(
+            self.select_and_load_directory)
+        file_menu.addAction(self.load_directory_action)
+        self.shortcut_manager.register_action('reload_directory',
+                                              self.reload_directory_action)
         self.reload_directory_action.triggered.connect(self.reload_directory)
         file_menu.addAction(self.reload_directory_action)
-        settings_action = QAction('Settings...', parent=self)
-        settings_action.setShortcut(QKeySequence('Ctrl+Alt+S'))
-        settings_action.triggered.connect(self.show_settings_dialog)
-        file_menu.addAction(settings_action)
-        exit_action = QAction('Exit', parent=self)
-        exit_action.setShortcut(QKeySequence('Ctrl+W'))
-        exit_action.triggered.connect(self.close)
-        file_menu.addAction(exit_action)
+        self.settings_action = QAction('Settings...', parent=self)
+        self.shortcut_manager.register_action('settings', self.settings_action)
+        self.settings_action.triggered.connect(self.show_settings_dialog)
+        file_menu.addAction(self.settings_action)
+        self.exit_action = QAction('Exit', parent=self)
+        self.shortcut_manager.register_action('exit', self.exit_action)
+        self.exit_action.triggered.connect(self.close)
+        file_menu.addAction(self.exit_action)
 
         edit_menu = menu_bar.addMenu('Edit')
-        self.undo_action.setShortcut(QKeySequence('Ctrl+Z'))
+        self.shortcut_manager.register_action('undo', self.undo_action)
         self.undo_action.triggered.connect(self.image_list_model.undo)
         self.undo_action.setDisabled(True)
         edit_menu.addAction(self.undo_action)
-        self.redo_action.setShortcut(QKeySequence('Ctrl+Y'))
+        self.shortcut_manager.register_action('redo', self.redo_action)
         self.redo_action.triggered.connect(self.image_list_model.redo)
         self.redo_action.setDisabled(True)
         edit_menu.addAction(self.redo_action)
         self.find_and_replace_action = QAction('Find and Replace...',
                                                parent=self)
-        self.find_and_replace_action.setShortcut(QKeySequence('Ctrl+R'))
+        self.shortcut_manager.register_action('find_replace',
+                                              self.find_and_replace_action)
         self.find_and_replace_action.triggered.connect(
             self.show_find_and_replace_dialog)
         edit_menu.addAction(self.find_and_replace_action)
         self.batch_reorder_tags_action = QAction('Batch Reorder Tags...',
                                                  parent=self)
-        self.batch_reorder_tags_action.setShortcut(QKeySequence('Ctrl+B'))
+        self.shortcut_manager.register_action('batch_reorder_tags',
+                                              self.batch_reorder_tags_action)
         self.batch_reorder_tags_action.triggered.connect(
             self.show_batch_reorder_tags_dialog)
         edit_menu.addAction(self.batch_reorder_tags_action)
         self.remove_duplicate_tags_action = QAction('Remove Duplicate Tags',
                                                     parent=self)
-        self.remove_duplicate_tags_action.setShortcut(QKeySequence('Ctrl+D'))
+        self.shortcut_manager.register_action(
+            'remove_duplicate_tags', self.remove_duplicate_tags_action)
         self.remove_duplicate_tags_action.triggered.connect(
             self.remove_duplicate_tags)
         edit_menu.addAction(self.remove_duplicate_tags_action)
         self.remove_empty_tags_action = QAction('Remove Empty Tags',
                                                 parent=self)
-        self.remove_empty_tags_action.setShortcut(QKeySequence('Ctrl+E'))
+        self.shortcut_manager.register_action('remove_empty_tags',
+                                              self.remove_empty_tags_action)
         self.remove_empty_tags_action.triggered.connect(
             self.remove_empty_tags)
         edit_menu.addAction(self.remove_empty_tags_action)
@@ -1100,17 +1067,21 @@ class MainWindow(QMainWindow):
 
         tools_menu = menu_bar.addMenu('Tools')
         self.export_images_action = QAction('Export Images...', parent=self)
-        self.export_images_action.setShortcut(QKeySequence('Ctrl+Shift+E'))
+        self.shortcut_manager.register_action('export_images',
+                                              self.export_images_action)
         self.export_images_action.triggered.connect(
             self.show_export_images_dialog)
         tools_menu.addAction(self.export_images_action)
-        # No keyboard shortcut: taggui-plus ships none either, and the
-        # natural candidates (Ctrl+D, Ctrl+Shift+D) are taken or reserved.
-        # The dialog's module (and its numpy/imagehash dependencies, used by
-        # its Near Duplicates mode) is imported lazily when it is opened, so
-        # they are never loaded at startup.
+        # No default keyboard shortcut: the natural candidates (Ctrl+D,
+        # Ctrl+Shift+D) are taken or reserved; the user can bind it in the
+        # Keyboard Shortcuts dialog. The dialog's module (and its
+        # numpy/imagehash dependencies, used by its Near Duplicates mode) is
+        # imported lazily when it is opened, so they are never loaded at
+        # startup.
         self.find_duplicates_action = QAction('Find Duplicates...',
                                               parent=self)
+        self.shortcut_manager.register_action('find_duplicates',
+                                              self.find_duplicates_action)
         self.find_duplicates_action.triggered.connect(
             self.show_find_duplicates_dialog)
         tools_menu.addAction(self.find_duplicates_action)
@@ -1120,6 +1091,73 @@ class MainWindow(QMainWindow):
         open_github_repository_action.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl(GITHUB_REPOSITORY_URL)))
         help_menu.addAction(open_github_repository_action)
+
+    def setup_shortcuts(self):
+        """Register every keyboard binding with the central `ShortcutManager`
+        and apply the configured sequences.
+
+        The menu actions register themselves in `create_menus` (that is where
+        they are created); this registers the Images pane's actions and the
+        window-wide navigation / focus / zoom / pan bindings, then applies
+        them. The manager creates the `QShortcut` objects (it owns them) and
+        wires the handlers below — including supplemental ones for bindings
+        with several sequences.
+        """
+        manager = self.shortcut_manager
+        for shortcut_id, action in (
+                self.image_list.list_view.get_shortcut_actions()).items():
+            manager.register_action(shortcut_id, action)
+        manager.register_global('focus_image_list_filter',
+                                self.image_list.raise_,
+                                self.image_list.filter_line_edit.setFocus)
+        manager.register_global('focus_add_tag_box',
+                                self.image_tags_editor.raise_,
+                                self.image_tags_editor.tag_input_box.setFocus)
+        # In the grouped (grid) view the single-image tag list is hidden, so
+        # use focus_tags_list to reach the right list in either mode.
+        manager.register_global('focus_image_tags_list',
+                                self.image_tags_editor.focus_tags_list)
+        manager.register_global('focus_all_tags_search',
+                                self.all_tags_editor.raise_,
+                                self.all_tags_editor.filter_line_edit.setFocus)
+        manager.register_global('focus_auto_caption_button',
+                                self.auto_captioner.raise_,
+                                self.auto_captioner.start_cancel_button.setFocus)
+        manager.register_global('go_to_previous_image',
+                                self.image_list.go_to_previous_image)
+        manager.register_global('go_to_next_image',
+                                self.image_list.go_to_next_image)
+        manager.register_global('jump_to_first_untagged_image',
+                                self.image_list.jump_to_first_untagged_image)
+        # Zoom and pan shortcuts for the preview (single image or grid).
+        manager.register_global('reset_image_zoom',
+                                self.image_viewer.reset_view)
+        manager.register_global('zoom_in', self.image_viewer.zoom_in)
+        manager.register_global('zoom_out', self.image_viewer.zoom_out)
+        manager.register_global('pan_image_left', self.image_viewer.pan_left)
+        manager.register_global('pan_image_right', self.image_viewer.pan_right)
+        manager.register_global('pan_image_up', self.image_viewer.pan_up)
+        manager.register_global('pan_image_down', self.image_viewer.pan_down)
+        manager.apply()
+
+    @Slot()
+    def _on_shortcuts_applied(self):
+        """Follow the configured shortcuts after every `ShortcutManager`
+        apply: the text boxes must strip exactly the single-key Ctrl/Alt/Meta
+        combinations the Undo/Redo actions now use (a bare key must keep
+        editing the text), and the menu bar needs a pass to lay out the
+        shortcut column with the new shortcut texts.
+        """
+        command_modifiers = (Qt.KeyboardModifier.ControlModifier
+                             | Qt.KeyboardModifier.AltModifier
+                             | Qt.KeyboardModifier.MetaModifier)
+        self._text_box_shortcut_remover.shortcuts = tuple(
+            sequence[0]
+            for action in (self.undo_action, self.redo_action)
+            for sequence in action.shortcuts()
+            if sequence.count() == 1
+            and sequence[0].keyboardModifiers() & command_modifiers)
+        self.menuBar().update()
 
     @Slot()
     def update_undo_and_redo_actions(self):

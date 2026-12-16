@@ -59,7 +59,7 @@ does not):
 
 There is **no** web backend, CI, or package manifest
 (`pyproject.toml`/`setup.py`) — it is a plain script-based app. There **is**
-an in-repo pytest suite (`tests/`, ~1050 tests, gated code coverage) —
+an in-repo pytest suite (`tests/`, ~1100 tests, gated code coverage) —
 see "Tests".
 
 ## Running it
@@ -109,7 +109,7 @@ see "Tests".
 
 ## Tests
 
-There is an in-repo pytest suite (`tests/`, 36 test files, ~1050 tests,
+There is an in-repo pytest suite (`tests/`, 39 test files, ~1100 tests,
 including 3 `slow` end-to-end pHash-scan tests). It verifies existing
 behavior — it is a regression net, not a spec. The full design, the
 per-module tier plan, and the measured numbers live in
@@ -202,7 +202,10 @@ if it exists).
 taggui/run_gui.py                  Entry point (QApplication, warning suppression,
                                    PyInstaller `compile_worker` re-exec hack)
 taggui/widgets/main_window.py      MainWindow: assembles everything, menus,
-                                   shortcuts, signal wiring (the app's "glue")
+                                   shortcut registration (the central
+                                   `ShortcutManager` — see "Keyboard
+                                   shortcuts"), signal wiring (the app's
+                                   "glue")
 taggui/widgets/image_list.py       Images pane; FilterLineEdit with the pyparsing
                                    filter grammar; the "Sort by" row (nine
                                    fields, persisted — see "Image list"
@@ -214,7 +217,10 @@ taggui/widgets/image_list.py       Images pane; FilterLineEdit with the pyparsin
                                    confirmation popup); the single-image
                                    "Open In Folder" (`Ctrl+Shift+O`, opens the
                                    system file manager with that image
-                                   selected);
+                                   selected); `get_shortcut_actions()` (the
+                                   pane's keyboard-bound actions by shortcut
+                                   id, registered with the central
+                                   `ShortcutManager`);
                                    `trash_images` / `move_images_to_folder`
                                    (shared file-move helpers, also used by the
                                    Find Duplicates dialog)
@@ -291,15 +297,20 @@ taggui/auto_captioning/models_list.py     MODELS list (combo box) +
 taggui/auto_captioning/models/*.py        One small subclass per model family
 taggui/auto_captioning/settings_group.py  SettingGroup enum (UI show/hide groups)
 taggui/dialogs/*.py                      Find & Replace, Batch Reorder, Settings
-                                   (storage backend + database path), Export Images,
-                                   Filter Help, Find Duplicates (dual-mode
+                                   (storage backend + database path + keyboard
+                                   shortcuts Configure row), Export Images,
+                                   Filter Help, Keyboard Shortcuts (the
+                                   bindings page), Find Duplicates (dual-mode
                                    exact / pHash near-duplicate review
                                    dialog), multi-image caption
                                    confirmation dialogs
 taggui/utils/*.py                        Settings helpers, Image dataclass,
                                    enums, thumbnail generation, QSettings-backed
                                    widgets, small Qt utilities, plus
-                                   `open_in_file_manager.py` (the platform-
+                                   `shortcut_manager.py` (the central
+                                   keyboard-shortcut bindings — see "Keyboard
+                                   shortcuts") and `open_in_file_manager.py`
+                                   (the platform-
                                    specific file-manager launch behind
                                    "Open In Folder")
 clip-vit-base-patch32/                   Bundled CLIP tokenizer (for the
@@ -1201,6 +1212,64 @@ item falls back to `Path`.
 - `MAX_TOKEN_COUNT = 75` in `taggui/widgets/image_tags_editor.py`; the label
   turns red above it. This is the same tokenizer the `tokens:` filter uses.
 
+### Keyboard shortcuts (fork)
+
+All user-facing bindings live in one central place:
+`taggui/utils/shortcut_manager.py`. `DEFAULT_SHORTCUT_SPECS` is the single
+catalog (id, dialog label, default sequences — 42 bindings: the menu
+actions, the Images-pane actions, and the window-wide navigation / zoom /
+pan / focus bindings); `ShortcutManager` registers the targets, resolves
+the configured sequences, applies them, persists user changes and resets
+them. **Do not scatter `setShortcut` / `QShortcut` creation outside the
+manager** — the manager's `apply()` is the single source of the live
+bindings.
+
+- **Registration**: the menu actions register in `create_menus`
+  (`register_action`); the Images pane's 15 actions register via
+  `ImageListView.get_shortcut_actions()`; the window-wide bindings
+  (previous/next image, jump to first untagged, zoom/pan, the five focus
+  jumps) register in `MainWindow.setup_shortcuts` with their handler lists
+  (`register_global`). The manager owns the `QShortcut` objects — parented
+  to the main window, which is what gives them the window-wide context —
+  one primary plus one supplemental `QShortcut` per extra sequence
+  (zoom-in defaults to both `Ctrl++` and `Ctrl+=`); old supplementals are
+  discarded on every apply, so repeated applies never accumulate.
+- **Resolution rules** (`resolve_shortcut_sequences`): the user's saved
+  choice wins; a default that reuses a key the user assigned to another
+  action is dropped (Qt treats a key bound to two actions as ambiguous and
+  then neither fires); configured ids the catalog does not know pass
+  through normalized (forward compatibility). The persisted value is the
+  `keyboard_shortcuts` QSettings key (a dict of id → sequence strings; a
+  non-dict stored value degrades to "no customizations", never a startup
+  crash). **Only bindings that differ from their default are persisted**
+  (`ShortcutManager.save` filters them), so a binding the user left at its
+  default is not frozen as an explicit choice — it keeps following the
+  default and picks up default changes on upgrade; custom sequences and
+  explicit clears (empty lists) are persisted. `applied` is emitted after
+  every change so the main window can follow.
+- **The bindings page** (`taggui/dialogs/keyboard_shortcuts_dialog.py`,
+  opened from Settings → "Keyboard shortcuts" → Configure..., which emits
+  `keyboard_shortcuts_requested`): one row per catalog binding with an
+  editable list of sequences ("+ Add binding" / per-row ✕ — multiple
+  sequences per action), per-row Reset / Clear buttons, and
+  "Reset All to Defaults" **behind a confirmation popup** (it replaces
+  every custom binding in the form). Save checks for duplicate sequences
+  (`QMessageBox.critical`, the dialog stays open), then hands the values to
+  `MainWindow.show_keyboard_shortcuts_dialog`, which saves them through
+  the manager — applied live, no restart (no restart warning is connected
+  to the Settings row).
+- **The text-box `ShortcutRemover` follows the Undo/Redo bindings**:
+  `MainWindow._on_shortcuts_applied` recomputes its stripped keys from the
+  actions' current sequences — only single-key Ctrl/Alt/Meta combinations
+  are stripped (a bare key, e.g. Backspace, must keep editing the text).
+- **"Select All Images" (Ctrl+A) uses `WidgetWithChildrenShortcut`
+  context**: it is scoped to the Images pane so it does not fire
+  window-wide (with the default window context it would steal Ctrl+A from
+  the tag lists).
+- The Find Duplicates **preview** dialog binds its own copies of the
+  zoom/reset keys (the manager's `QShortcut`s are parented to the main
+  window and do not reach a separate top-level window).
+
 ### Settings
 
 - All persistent settings are QSettings with organization/application
@@ -1245,6 +1314,11 @@ item falls back to `Path`.
   `MainWindow.refresh_image_list_resolution_badge_style` routes to
   `ImageListView.refresh_resolution_badge_style` (delegate update +
   viewport repaint) — the same mechanism as the grid page/count overlay.
+- Keyboard shortcuts (fork): `keyboard_shortcuts` (a dict of shortcut id →
+  sequence strings; written by `ShortcutManager`, read at startup and after
+  every change) — see "Keyboard shortcuts". The Settings dialog's
+  "Keyboard shortcuts" row has a Configure... button emitting
+  `keyboard_shortcuts_requested` (no restart needed).
 - Settings that require a restart (font size, tag separator, image width, file
   formats, autocomplete, models directory) show a warning in the Settings
   dialog; new restart-required settings should too.

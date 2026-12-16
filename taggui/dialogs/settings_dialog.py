@@ -33,6 +33,10 @@ class SettingsDialog(QDialog):
     # there) instead of the one that was in use. The main window re-points its
     # active storage to the new database and reloads the directory.
     database_changed_requested = Signal()
+    # Emitted when the user asks to configure the keyboard shortcuts: the main
+    # window opens the Keyboard Shortcuts dialog (bindings apply live, no
+    # restart needed).
+    keyboard_shortcuts_requested = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -271,6 +275,14 @@ class SettingsDialog(QDialog):
             int(clear_thumbnail_cache_button.sizeHint().width() * 1.3))
         clear_thumbnail_cache_button.clicked.connect(
             self.handle_clear_thumbnail_cache)
+        # Opens the Keyboard Shortcuts bindings page (applies live; no restart
+        # needed, so no restart warning is connected to it).
+        self.keyboard_shortcuts_button = QPushButton('Configure...')
+        self.keyboard_shortcuts_button.setAutoDefault(False)
+        self.keyboard_shortcuts_button.setFixedWidth(
+            int(self.keyboard_shortcuts_button.sizeHint().width() * 1.3))
+        self.keyboard_shortcuts_button.clicked.connect(
+            self.keyboard_shortcuts_requested.emit)
         self._update_storage_rows_enabled()
         # The database location that is currently active. Used so that the
         # same location is not migrated again on repeated commits.
@@ -357,6 +369,10 @@ class SettingsDialog(QDialog):
         grid_layout.addWidget(thumbnail_cache_max_size_spin_box, 23, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(clear_thumbnail_cache_button, 24, 1,
+                              Qt.AlignmentFlag.AlignLeft)
+        grid_layout.addWidget(QLabel('Keyboard shortcuts'), 25, 0,
+                              Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(self.keyboard_shortcuts_button, 25, 1,
                               Qt.AlignmentFlag.AlignLeft)
         layout.addLayout(grid_layout)
 
