@@ -64,6 +64,12 @@ class ExportImagesDialog(QDialog):
         grid_layout.addWidget(self.move_images_check_box, 2, 1)
         self.output_folder_line_edit = SettingsLineEdit(
             key='export_directory')
+        # The field must be wide enough to show a remembered output folder
+        # path instead of truncating it to a few characters; without a
+        # minimum the dialog opens at its (tiny) size hint — a scrunched
+        # window where the path field is barely a hundred pixels wide. The
+        # Settings dialog's path fields use the same 400 px minimum.
+        self.output_folder_line_edit.setMinimumWidth(400)
         self.browse_button = QPushButton('Browse...')
         # Browse must never grab Enter: the default action of the dialog is
         # to export, so the default button is `export_button`, not Browse.
