@@ -776,8 +776,16 @@ class ImageViewer(QWidget):
         return placeholder
 
     @Slot()
-    def load_image(self, proxy_image_index: QModelIndex,
+    def load_image(self, proxy_image_index: QModelIndex, *,
                    preserve_view: bool = False):
+        # `preserve_view` is keyword-only on purpose: this slot is connected
+        # to `QItemSelectionModel.currentChanged`, which emits TWO arguments
+        # (current, previous), and PySide6 passes both positionally. With a
+        # positional second parameter the *previous* index (always truthy —
+        # even an invalid QModelIndex is) would land in `preserve_view` and
+        # suppress the zoom reset below for every selection change. Keyword-only
+        # keeps the signal to `current` only; the Find Duplicates preview opt in
+        # with `preserve_view=True`.
         if self._grid_mode:
             # A grid is being shown for a multi-image selection; ignore
             # single-image loads until the grid is torn down via exit_grid().
