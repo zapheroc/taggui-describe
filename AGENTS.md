@@ -211,7 +211,10 @@ taggui/widgets/image_list.py       Images pane; FilterLineEdit with the pyparsin
                                    "Delete Tags" / "Delete Description"
                                    clears, `Ctrl+Shift+Del` /
                                    `Ctrl+Shift+Backspace`, each guarded by a
-                                   confirmation popup);
+                                   confirmation popup); the single-image
+                                   "Open In Folder" (`Ctrl+Shift+O`, opens the
+                                   system file manager with that image
+                                   selected);
                                    `trash_images` / `move_images_to_folder`
                                    (shared file-move helpers, also used by the
                                    Find Duplicates dialog)
@@ -295,7 +298,10 @@ taggui/dialogs/*.py                      Find & Replace, Batch Reorder, Settings
                                    confirmation dialogs
 taggui/utils/*.py                        Settings helpers, Image dataclass,
                                    enums, thumbnail generation, QSettings-backed
-                                   widgets, small Qt utilities
+                                   widgets, small Qt utilities, plus
+                                   `open_in_file_manager.py` (the platform-
+                                   specific file-manager launch behind
+                                   "Open In Folder")
 clip-vit-base-patch32/                   Bundled CLIP tokenizer (for the
                                    Stable Diffusion token counter only)
 images/                                  App icon and README screenshots
