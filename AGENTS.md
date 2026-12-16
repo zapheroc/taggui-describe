@@ -1266,9 +1266,11 @@ bindings.
   context**: it is scoped to the Images pane so it does not fire
   window-wide (with the default window context it would steal Ctrl+A from
   the tag lists).
-- The Find Duplicates **preview** dialog binds its own copies of the
-  zoom/reset keys (the manager's `QShortcut`s are parented to the main
-  window and do not reach a separate top-level window).
+- The Find Duplicates **preview** dialog binds its own `QShortcut` objects
+  for zoom/reset (the manager's `QShortcut`s are parented to the main window
+  and do not reach a separate top-level window), but their sequences come
+  from the manager, so a user rebind of `zoom_in` / `zoom_out` /
+  `reset_image_zoom` is followed there too.
 
 ### Settings
 

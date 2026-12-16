@@ -42,7 +42,7 @@ import pytest
 from PIL import Image as PilImage
 from PySide6.QtCore import (QCoreApplication, QEvent, QPoint, QSize,
                             QThreadPool, Qt)
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QKeySequence, QShortcut
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QApplication, QCheckBox, QProgressDialog,
                                QRadioButton)
@@ -61,6 +61,7 @@ from models.image_storage import (
 from models.similarity import PHASH_VERSION
 from utils.image import Image
 from utils.settings import get_settings
+from utils.shortcut_manager import ShortcutManager
 
 from tests.helpers import make_duplicate, make_image
 
@@ -486,7 +487,7 @@ def _fake_preview_dialog(monkeypatch) -> list:
 
     class _FakePreviewDialog:
         def __init__(self, parent, keep_widgets, index, thumbnails=None,
-                     stats=None, relations=None):
+                     stats=None, relations=None, shortcut_manager=None):
             calls.append((keep_widgets, index))
 
         def setAttribute(self, *args):
@@ -1775,6 +1776,85 @@ class TestDuplicatesRendering:
         assert len(dialog._group_cards) == 1
         assert dialog._group_cards[0].box.title() == \
             'Exact duplicates \u2014 2 images'
+
+
+# --- The preview's zoom/reset bindings follow the shortcut manager -----------
+#
+# The manager's own `QShortcut`s are parented to the main window (window-wide
+# context), so they do not reach the preview's separate top-level window — the
+# preview binds its own copies. But their sequences come from the manager, so a
+# user rebind of `zoom_in` / `zoom_out` / `reset_image_zoom` is followed here
+# too. These tests construct the real preview (the image-load step is skipped —
+# it is not what is tested and would touch the file system) and inspect the
+# `QShortcut`s it binds.
+
+
+def _preview_zoom_keys(preview) -> set[str]:
+    """The portable-text key sequences of the preview's `QShortcut`s."""
+    return {shortcut.key().toString(
+                QKeySequence.SequenceFormat.PortableText)
+            for shortcut in preview.findChildren(QShortcut)}
+
+
+def _make_zoom_preview(monkeypatch, shortcut_manager=None):
+    """A standalone `_PreviewDialog` around one image, with the image-load
+    step (`_show_current`) skipped — it is not what is tested and would touch
+    the file system. The caller must destroy it via `_destroy_preview`."""
+    monkeypatch.setattr(fdd._PreviewDialog, '_show_current',
+                        lambda self, keep_zoom=False: None)
+    image = Image(Path('/tmp/preview-zoom-bindings.png'), (64, 48))
+    return fdd._PreviewDialog(None, [(None, image)], 0,
+                              shortcut_manager=shortcut_manager)
+
+
+def _destroy_preview(preview) -> None:
+    """Destroy the preview's C++ object on the GUI thread (the same
+    deferred-delete delivery the `make_dialog` fixture uses), so it is not
+    freed by the cyclic GC on a QThreadPool worker thread."""
+    preview.deleteLater()
+    QCoreApplication.instance().sendPostedEvents(
+        preview, QEvent.Type.DeferredDelete)
+
+
+def test_preview_zoom_bindings_follow_the_manager(settings, monkeypatch):
+    # Rebound zoom/reset sequences are bound in the preview (the manager's own
+    # shortcuts cannot reach this separate window), replacing the defaults.
+    manager = ShortcutManager(settings=settings)
+    manager.save({'zoom_in': ['Ctrl+Shift+Z'],
+                  'zoom_out': ['Ctrl+Shift+X'],
+                  'reset_image_zoom': ['Ctrl+Shift+R']})
+    preview = _make_zoom_preview(monkeypatch, manager)
+    try:
+        keys = _preview_zoom_keys(preview)
+        assert {'Ctrl+Shift+Z', 'Ctrl+Shift+X', 'Ctrl+Shift+R'} <= keys
+        assert not {'Ctrl++', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0'} & keys
+    finally:
+        _destroy_preview(preview)
+
+
+def test_preview_zoom_bindings_default_without_a_manager(monkeypatch):
+    # No manager (standalone construction): the catalog defaults are bound —
+    # the same sequences the preview hardcoded before the manager was wired in.
+    preview = _make_zoom_preview(monkeypatch)
+    try:
+        keys = _preview_zoom_keys(preview)
+        assert {'Ctrl+0', 'Ctrl++', 'Ctrl+=', 'Ctrl+-'} <= keys
+    finally:
+        _destroy_preview(preview)
+
+
+def test_preview_cleared_zoom_binding_is_unbound(settings, monkeypatch):
+    # An explicitly cleared binding stays unbound in the preview (it does not
+    # fall back to the default); the other zoom bindings are untouched.
+    manager = ShortcutManager(settings=settings)
+    manager.save({'zoom_in': []})
+    preview = _make_zoom_preview(monkeypatch, manager)
+    try:
+        keys = _preview_zoom_keys(preview)
+        assert not {'Ctrl++', 'Ctrl+='} & keys
+        assert {'Ctrl+-', 'Ctrl+0'} <= keys
+    finally:
+        _destroy_preview(preview)
 
 
 # --- Near Duplicates mode: the synthesized scan state -------------------------
@@ -3118,7 +3198,7 @@ class TestModelChangeWhileDialogOpen:
 
         class _FakePreviewDialog:
             def __init__(self, parent, keep_widgets, index, thumbnails=None,
-                         stats=None, relations=None):
+                         stats=None, relations=None, shortcut_manager=None):
                 pass
 
             def setAttribute(self, *args):

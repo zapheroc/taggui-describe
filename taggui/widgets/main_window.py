@@ -891,7 +891,8 @@ class MainWindow(QMainWindow):
         find_duplicates_dialog = FindDuplicatesDialog(
             parent=self, image_list_model=self.image_list_model,
             reload_callback=self.reload_directory,
-            select_paths_callback=self.select_image_paths)
+            select_paths_callback=self.select_image_paths,
+            shortcut_manager=self.shortcut_manager)
         find_duplicates_dialog.exec()
 
     @Slot(list)
