@@ -10,7 +10,9 @@ dialog's wiring: the pre-move confirmation, the per-image "only after
 exported" guarantee, the in-place exclusion, the failed-export exclusion, the
 reload callback, and the reporting of a failed output-folder listing. A
 successful export shows no popup (success is implied unless an image failed),
-and the Export button is the dialog's default control (not Browse).
+the Export button is the dialog's default control (not Browse), and the
+dialog opens wide enough for its settings to fit (a scrunched window would
+truncate a remembered output folder path).
 """
 import os
 from pathlib import Path
@@ -282,6 +284,21 @@ def test_export_button_is_the_default_not_browse(
     # opening the folder picker.
     assert dialog.export_button.isDefault()
     assert not dialog.browse_button.autoDefault()
+
+
+def test_dialog_opens_wide_enough_for_its_settings(
+        load_images, make_export_dialog):
+    def populate(directory):
+        make_image(directory / 'a.png')
+    model = load_images(populate)
+    dialog = make_export_dialog(model)
+    # Regression: the dialog opened at its tiny size hint — a scrunched
+    # ~345 px-wide window in which a remembered output folder path was
+    # truncated to a few characters. The output folder field keeps a
+    # 400 px minimum width (the Settings dialog's path-field convention),
+    # so the dialog opens wide enough for every setting to fit.
+    assert dialog.output_folder_line_edit.minimumWidth() >= 400
+    assert dialog.minimumSizeHint().width() >= 500
 
 
 def test_successful_copy_export_shows_no_popup(
