@@ -1005,3 +1005,40 @@ def test_select_image_paths_makes_the_first_match_current(load_window_images):
     assert [index.row() for index in selection_model.selectedRows()] == [1, 2]
     proxy = model.proxy_image_list_model
     assert selection_model.currentIndex() == proxy.index(1, 0)
+
+
+# --- Preview zoom: reset when the current image changes -------------------------
+
+def test_selecting_a_new_image_resets_the_preview_zoom(load_window_images):
+    """Regression: the preview zoom must not carry over between images.
+
+    `ImageViewer.load_image` is connected to `QItemSelectionModel.currentChanged`,
+    which emits TWO arguments (current, previous). `preserve_view` is the slot's
+    second parameter, so if it were positional, PySide6 would pass the *previous*
+    index into it — and an invalid QModelIndex is still truthy — making
+    `not preserve_view` always False and skipping the zoom reset on every
+    selection change: the previous image's zoom would be kept and could crop the
+    new one without it being apparent. `preserve_view` is keyword-only, so the
+    signal fills only `current`.
+    """
+    window = load_window_images(
+        lambda d: [make_image(d / 'a.png'), make_image(d / 'b.png')])
+    viewer = window.image_viewer
+    # `zoom_image` is a no-op until the current image has decoded (it checks
+    # `original_pixmap`), so wait for the first image's full-resolution load.
+    _process_until(lambda: not viewer.image_label.original_pixmap.isNull())
+    viewer.zoom_image(240)  # two wheel notches in
+    assert viewer.zoom_factor > 1.0
+    # Moving to a different image resets the zoom (and the scroll) to fit.
+    window.image_list_selection_model.setCurrentIndex(
+        window.proxy_image_list_model.index(1, 0),
+        QItemSelectionModel.SelectionFlag.ClearAndSelect)
+    assert viewer.zoom_factor == 1.0
+    # The Find Duplicates preview opts in to keeping the view across a group,
+    # so `preserve_view=True` must still suppress the reset.
+    _process_until(lambda: not viewer.image_label.original_pixmap.isNull())
+    viewer.zoom_image(240)
+    assert viewer.zoom_factor > 1.0
+    viewer.load_image(window.proxy_image_list_model.index(1, 0),
+                      preserve_view=True)
+    assert viewer.zoom_factor > 1.0
