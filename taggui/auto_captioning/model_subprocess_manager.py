@@ -13,12 +13,17 @@ _RESPONSE_POLL_INTERVAL = 0.5
 
 def _config_signature(caption_settings):
     """Keys that require a fresh process when they change."""
-    # TODO: The signature will be different for an llama-cpp-python model and transformers model
-    # The llama.cpp model-load settings are `Llama` constructor arguments,
-    # so they cannot be applied to an already-loaded model. The thinking
-    # settings are deliberately NOT here: they are chat-template variables
-    # the worker updates in place on the reuse path (see
-    # `LlamaCaptioningModel.update_caption_settings`).
+    # Every llama.cpp model runs through a `llama-server` subprocess: the
+    # model-load settings (`n_ctx`, `n_gpu_layers`, `kv_cache_type`) are
+    # server start-up flags, so they cannot be applied to a running server
+    # — a change respawns the worker. The thinking settings are deliberately
+    # NOT here: they are per-request body fields (see
+    # `LlamaServerCaptioningModel.get_thinking_fields`). The Qwen4 n-gram
+    # table choice IS here for the same reason the load settings are: the
+    # download path links the chosen table as the model's second shard at
+    # load time (`ensure_second_shard`), and a running server has already
+    # mapped the old one — a change must spawn a fresh worker that
+    # re-links it, not take the reuse path.
     llama_settings = caption_settings.get('llama_settings') or {}
     return (
         caption_settings.get('model_id'),
@@ -28,6 +33,7 @@ def _config_signature(caption_settings):
         llama_settings.get('n_ctx'),
         llama_settings.get('n_gpu_layers'),
         llama_settings.get('kv_cache_type'),
+        llama_settings.get('ngram_table'),
     )
 
 

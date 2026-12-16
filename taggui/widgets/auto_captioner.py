@@ -8,18 +8,21 @@ from PySide6.QtCore import (QObject, QRunnable, QSettings, QSize, Qt,
 from PySide6.QtGui import (QFontMetrics, QIcon, QMouseEvent, QPainter,
                            QPainterPath, QPalette, QPaintEvent, QPen,
                            QPixmap, QTextCursor)
-from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFormLayout,
-                               QFrame, QHBoxLayout, QLabel, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QScrollArea,
-                               QSlider, QVBoxLayout, QWidget, QApplication,
-                               QPushButton)
+from PySide6.QtWidgets import (QAbstractScrollArea, QComboBox, QDockWidget,
+                               QFormLayout, QFrame, QHBoxLayout, QLabel,
+                               QMessageBox, QPlainTextEdit, QProgressBar,
+                               QScrollArea, QSlider, QVBoxLayout, QWidget,
+                               QApplication, QPushButton)
 
 from auto_captioning.captioning_thread import CaptioningThread
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
                                             KV_CACHE_TYPE_NAMES,
+                                            NGRAM_TABLE_NAMES,
                                             REASONING_EFFORTS,
                                             UNKNOWN_GPU_LAYERS_MAX,
-                                            get_llama_defaults)
+                                            get_llama_defaults,
+                                            get_reasoning_effort_default,
+                                            get_reasoning_efforts)
 from auto_captioning.model_subprocess_manager import ModelSubprocessManager
 from auto_captioning.models_list import MODELS, get_setting_groups
 from dialogs.caption_multiple_images_dialog import CaptionMultipleImagesDialog
@@ -35,7 +38,7 @@ from utils.settings_widgets import (FocusedScrollSettingsComboBox,
                                     SettingsPlainTextEdit)
 from utils.utils import pluralize
 from widgets.image_list import ImageList
-from auto_captioning.settings_group import SettingGroup
+from auto_captioning.settings_group import LLAMA_SPECIFIC_GROUPS, SettingGroup
 
 
 BITSANDBYTES_AVAILABLE = importlib.util.find_spec('bitsandbytes') is not None
@@ -46,6 +49,12 @@ BITSANDBYTES_AVAILABLE = importlib.util.find_spec('bitsandbytes') is not None
 # default/minimum, so it adapts to the user's font size).
 PROMPT_DEFAULT_LINES = 4
 PROMPT_MIN_LINES = 2
+
+# The console's default and minimum heights, in text lines — the same grip
+# mechanism and persistence convention as the prompt box (the console grip
+# persists its height under `console_box_height`).
+CONSOLE_DEFAULT_LINES = 4
+CONSOLE_MIN_LINES = 2
 
 
 def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
@@ -63,32 +72,35 @@ def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
     text_edit.setFixedHeight(height)
 
 
-class PromptResizeGrip(QFrame):
-    """The thin full-width strip under the prompt box.
+class TextResizeGrip(QFrame):
+    """The thin full-width strip under a text box (the prompt box and the
+    Auto-Captioner's console).
 
-    Dragged up/down to resize the prompt box to any height (clamped to
-    `PROMPT_MIN_LINES` lines); the height is persisted when the drag ends,
+    Dragged up/down to resize the box to any height (clamped to `min_lines`
+    lines); the height is persisted under `settings_key` when the drag ends,
     so the box reopens in the size the user left it in.
     """
 
     def __init__(self, text_edit: QPlainTextEdit, settings: QSettings,
+                 settings_key: str, default_lines: int, min_lines: int,
                  parent: QWidget | None = None):
         super().__init__(parent)
         self.text_edit = text_edit
         self.settings = settings
+        self.settings_key = settings_key
         self.setFixedHeight(8)
         self.setCursor(Qt.CursorShape.SizeVerCursor)
-        self.setToolTip('Drag up or down to resize the prompt box. '
+        self.setToolTip('Drag up or down to resize the box. '
                         'The box remembers its height.')
         # The drag floor, in pixels (calibrated from a line count so it
         # adapts to the user's font size).
-        set_text_edit_height(self.text_edit, PROMPT_MIN_LINES)
+        set_text_edit_height(self.text_edit, min_lines)
         self._min_height = self.text_edit.minimumHeight()
         # The saved height (in pixels) wins over the default; a missing or
         # non-positive value falls back to the default line count.
-        saved = self.settings.value('prompt_box_height', type=int)
+        saved = self.settings.value(settings_key, type=int)
         if saved is None or saved <= 0:
-            set_text_edit_height(self.text_edit, PROMPT_DEFAULT_LINES)
+            set_text_edit_height(self.text_edit, default_lines)
         else:
             self._apply_height(saved)
         self._drag_start_global_y: int | None = None
@@ -123,7 +135,7 @@ class PromptResizeGrip(QFrame):
             self._drag_start_height = None
             self.releaseMouse()
             self.settings.setValue(
-                'prompt_box_height', self.text_edit.minimumHeight())
+                self.settings_key, self.text_edit.minimumHeight())
             event.accept()
 
     def paintEvent(self, event: QPaintEvent):
@@ -268,8 +280,11 @@ class CaptionSettingsForm(QVBoxLayout):
             'Instructions given to the captioning model. You can use '
             '{tags}, {name}, or {directory}/{folder} to insert '
             'information about each image into the prompt.')
-        self.prompt_resize_grip = PromptResizeGrip(self.prompt_text_edit,
-                                                   self.settings)
+        self.prompt_resize_grip = TextResizeGrip(self.prompt_text_edit,
+                                                 self.settings,
+                                                 'prompt_box_height',
+                                                 PROMPT_DEFAULT_LINES,
+                                                 PROMPT_MIN_LINES)
         # The grip and the box share one container so the per-model row
         # visibility (the taggers have no prompt row) hides both together.
         self.prompt_box = QWidget()
@@ -302,8 +317,11 @@ class CaptionSettingsForm(QVBoxLayout):
         # Thinking — the llama.cpp models only. The checkbox is a basic
         # row (it controls the caption itself; the reasoning block is
         # stripped from the caption before it is saved); the reasoning-
-        # effort row below it is shown for the Qwen 3.8 only, whose
-        # template takes an effort variable.
+        # effort row below it is shown for the models whose template takes
+        # an effort variable (the Qwen ones), and its items follow the
+        # selected model (see `_update_reasoning_effort_items`). Qwen4 has
+        # no checkbox: its effort list includes `off`, so the effort row
+        # alone is the thinking control (see `_sync_reasoning_effort_enabled`).
         self.enable_thinking_check_box = SettingsBigCheckBox(
             key='llama_enable_thinking', default=False)
         self.enable_thinking_check_box.setToolTip(
@@ -322,10 +340,31 @@ class CaptionSettingsForm(QVBoxLayout):
         self.reasoning_effort_combo_box.addItems(REASONING_EFFORTS)
         self.reasoning_effort_combo_box.setToolTip(
             'How much the model thinks before writing the caption '
-            '(Qwen 3.8 only, with thinking enabled).')
+            '(Qwen models only; the available values depend on the '
+            'selected model). For Qwen 4, "off" means no thinking '
+            'block — the row is the thinking control for that model.')
         self._register(self.basic_settings_form,
                        self.reasoning_effort_combo_box,
                        SettingGroup.REASONING_EFFORT)
+
+        # Qwen4's n-gram table download choice — the size of the table the
+        # download path links as the model's second GGUF shard. The other
+        # llama models have no table, so the row is Qwen4-only.
+        self.ngram_table_combo_box = FocusedScrollSettingsComboBox(
+            key='llama_ngram_table',
+            default=DEFAULT_LLAMA_SETTINGS['ngram_table'])
+        self.ngram_table_combo_box.addItems(NGRAM_TABLE_NAMES)
+        self.ngram_table_combo_box.setToolTip(
+            'The size of the model\'s n-gram embedding table, downloaded '
+            'next to the model as its second GGUF shard: Q8_0 is ~22 GB '
+            '(smaller, not benchmarked), BF16 ~41 GB (the model card\'s '
+            'recommendation). The table is memory-mapped from the SSD at '
+            'runtime, so keep the models directory on a fast drive. The '
+            'choice applies when the model files are downloaded; changing '
+            'it later re-links the table on the next load.')
+        self._register(self.basic_settings_form,
+                       self.ngram_table_combo_box,
+                       SettingGroup.NGRAM_TABLE)
 
         # Add seperator line
         self.basic_settings_form.addRow(HorizontalLine())
@@ -830,8 +869,13 @@ class CaptionSettingsForm(QVBoxLayout):
             visible = (not group) or group in active_groups
             form.setRowVisible(field, visible)
 
-        # The llama rows' per-model defaults and bounds.
-        if SettingGroup.ENABLE_THINKING in active_groups:
+        # The llama rows' per-model defaults and bounds — for the models
+        # that show any llama-specific row (every llama-backend model
+        # qualifies, Qwen4 included even without the thinking checkbox
+        # row). The intersection is with the llama-only groups: the llama
+        # and transformers families share rows (PROMPT, MAX_TOKENS, ...),
+        # so those do not identify the backend.
+        if LLAMA_SPECIFIC_GROUPS & active_groups:
             self._update_llama_rows(model_id)
 
         # bitsandbytes / device override for the load-in-4-bit row.
@@ -863,6 +907,45 @@ class CaptionSettingsForm(QVBoxLayout):
         # The range/value change above is signal-blocked (it must not
         # persist), so refresh the label here.
         self._sync_gpu_layers_label()
+        self._update_reasoning_effort_items(model_id)
+        # The effort row's enabled state follows the model too (the
+        # checkbox is hidden for the models without a thinking row).
+        self._sync_reasoning_effort_enabled()
+
+    def _update_reasoning_effort_items(self, model_id: str):
+        """Repopulate the reasoning-effort combo for the selected model.
+
+        The accepted effort values differ per model (the Qwen 4 template
+        raises on values its list does not contain), so the items follow
+        the model. The persisted value is kept when the new model accepts
+        it; otherwise — and while nothing was ever persisted — the combo
+        shows the model's default (the Qwen 4 template's `high`, its model
+        card's default; the shared `xhigh` for the others) without
+        persisting it (the stored value survives for the model that
+        accepts it). All under blocked signals so the swap itself is never
+        persisted.
+        """
+        efforts = get_reasoning_efforts(model_id)
+        combo_box = self.reasoning_effort_combo_box
+        # "Unset" is detected with `contains()` (a missing key reads back
+        # as the default value, which would mask it — the same as the
+        # context-size row).
+        if self.settings.contains(combo_box.key):
+            persisted = self.settings.value(combo_box.key, type=str)
+        else:
+            persisted = None
+        target = (persisted if persisted in efforts
+                  else get_reasoning_effort_default(model_id))
+        combo_box.blockSignals(True)
+        try:
+            combo_box.clear()
+            # `SettingsComboBox.addItems` would connect another persistence
+            # handler on every model switch; the base-class method swaps the
+            # items without it.
+            QComboBox.addItems(combo_box, efforts)
+            combo_box.setCurrentText(target)
+        finally:
+            combo_box.blockSignals(False)
 
     def _sync_gpu_layers_label(self):
         # The slider's top position is "All"; the other positions are
@@ -875,9 +958,14 @@ class CaptionSettingsForm(QVBoxLayout):
     def _sync_reasoning_effort_enabled(self):
         # The reasoning-effort row is only meaningful while thinking is
         # on (the template reads the effort variable in the thinking
-        # branch only), so the row's widget follows the checkbox.
+        # branch only), so the row's widget follows the checkbox — except
+        # for the models whose effort list includes `off`: there the effort
+        # row IS the thinking control (no checkbox row is shown for them,
+        # so its state must not gate the row), and the row stays enabled.
+        efforts = get_reasoning_efforts(self.model_combo_box.currentText())
         self.reasoning_effort_combo_box.setEnabled(
-            self.enable_thinking_check_box.isChecked())
+            'off' in efforts
+            or self.enable_thinking_check_box.isChecked())
 
     @Slot(str)
     def set_load_in_4_bit_visibility(self, device: str):
@@ -939,7 +1027,8 @@ class CaptionSettingsForm(QVBoxLayout):
                 'enable_thinking':
                     self.enable_thinking_check_box.isChecked(),
                 'reasoning_effort':
-                    self.reasoning_effort_combo_box.currentText()
+                    self.reasoning_effort_combo_box.currentText(),
+                'ngram_table': self.ngram_table_combo_box.currentText()
             },
             'wd_tagger_settings': {
                 'show_probabilities':
@@ -1105,16 +1194,29 @@ class AutoCaptioner(QDockWidget):
         self.progress_bar.setFormat('%v / %m images captioned (%p%)')
         self.progress_bar.hide()
         self.console_text_edit = QPlainTextEdit()
-        set_text_edit_height(self.console_text_edit, 4)
         self.console_text_edit.setReadOnly(True)
-        self.console_text_edit.hide()
+        # The console is resizable like the prompt box: the grip strip under
+        # it is dragged up/down to whatever height the user wants, and the
+        # height is remembered in the `console_box_height` setting.
+        self.console_resize_grip = TextResizeGrip(
+            self.console_text_edit, self.settings, 'console_box_height',
+            CONSOLE_DEFAULT_LINES, CONSOLE_MIN_LINES)
+        # The console and its grip share one container so they show and hide
+        # together: the console starts hidden and is revealed with the first
+        # console output (the same pattern the prompt box uses).
+        self.console_box = QWidget()
+        console_box_layout = QVBoxLayout(self.console_box)
+        console_box_layout.setContentsMargins(0, 0, 0, 0)
+        console_box_layout.addWidget(self.console_text_edit)
+        console_box_layout.addWidget(self.console_resize_grip)
+        self.console_box.hide()
         self.caption_settings_form = CaptionSettingsForm()
         # Everything below the pinned start button is scrollable. The
         # progress bar is pinned next to the start button so it stays
         # visible while captioning runs.
         scroll_container = QWidget()
         scroll_layout = QVBoxLayout(scroll_container)
-        scroll_layout.addWidget(self.console_text_edit)
+        scroll_layout.addWidget(self.console_box)
         scroll_layout.addLayout(self.caption_settings_form)
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
@@ -1239,8 +1341,8 @@ class AutoCaptioner(QDockWidget):
         text = text.strip()
         if not text:
             return
-        if self.console_text_edit.isHidden():
-            self.console_text_edit.show()
+        if self.console_box.isHidden():
+            self.console_box.show()
         if self.replace_last_console_text_edit_block:
             self.replace_last_console_text_edit_block = False
             # Select and remove the last block of text.

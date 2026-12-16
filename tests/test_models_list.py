@@ -6,9 +6,8 @@ The auto-captioning model dispatch (`auto_captioning/models_list.py`):
   `wd` + `tagger` pair, the llama ids, the unknown-id fallback)
 - `get_setting_groups`: the same dispatch *without* importing any backend,
   and it must agree with the (stubbed) classes' `get_setting_groups()`
-- neither entry point loads a heavy library
-- `_import_llama_model`: the CUDA shared-library load failure is reworded
-  into an actionable message; any other error is re-raised unchanged
+- neither entry point loads a heavy library (the three llama model
+  classes import the `llama-server` backend, which is stdlib-only)
 
 Every real model module is replaced with a fake `sys.modules` entry before
 any dispatch, so the real (heavy) modules are never imported. The fakes
@@ -22,7 +21,7 @@ import pytest
 
 from auto_captioning import models_list
 from auto_captioning.settings_group import (LLAMA_GROUPS, PIXAI_TAGGER_GROUPS,
-                                            QWEN38_GROUPS,
+                                            QWEN38_GROUPS, QWEN4_GROUPS,
                                             TRANSFORMERS_GROUPS,
                                             WD_TAGGER_GROUPS)
 
@@ -53,6 +52,9 @@ FAKE_BACKENDS = {
     'auto_captioning.models.gemma_4': ('Gemma4', LLAMA_GROUPS),
     # The Qwen 3.8 shows the extra reasoning-effort row.
     'auto_captioning.models.qwen_3_8': ('Qwen38', QWEN38_GROUPS),
+    # Qwen4 shows the same rows (its own effort values); it runs through
+    # the llama-server backend, which never imports `llama_cpp`.
+    'auto_captioning.models.qwen_4': ('Qwen4', QWEN4_GROUPS),
     'auto_captioning.transformers_captioning_model':
         ('TransformersCaptioningModel', TRANSFORMERS_GROUPS),
 }
@@ -166,6 +168,19 @@ class TestGetModelClassDispatch:
         assert (models_list.get_model_class(
             'HauhauCS/Qwen3.8-27B-Uncensored')
             is fake_backends['Qwen38'])
+        assert (models_list.get_model_class(
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO')
+            is fake_backends['Qwen4'])
+
+    def test_the_qwen_ids_do_not_overlap(self, fake_backends):
+        # 'qwen3.8' and 'qwen4' are disjoint substrings, so the dispatch
+        # order between them does not matter; neither id matches the other.
+        assert (models_list.get_model_class(
+            'HauhauCS/Qwen3.8-27B-Uncensored')
+            is fake_backends['Qwen38'])
+        assert (models_list.get_model_class(
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO')
+            is fake_backends['Qwen4'])
 
     def test_unknown_ids_fall_back_to_the_generic_backend(
             self, fake_backends):
@@ -178,6 +193,9 @@ class TestGetModelClassDispatch:
             is fake_backends['WdTagger'])
         assert (models_list.get_model_class('PixAI-Labs/PIXAI-tagger')
                 is fake_backends['PixAiTagger'])
+        assert (models_list.get_model_class(
+            'ISTA-DASLAB/QWEN4-35B-A3B-GSQ-RCO')
+            is fake_backends['Qwen4'])
 
 
 # --- get_setting_groups -------------------------------------------------------------
@@ -201,6 +219,8 @@ class TestGetSettingGroups:
             'llmfan46/gemma-4-31B-it-uncensored-heretic') == LLAMA_GROUPS)
         assert (models_list.get_setting_groups(
             'HauhauCS/Qwen3.8-27B-Uncensored') == QWEN38_GROUPS)
+        assert (models_list.get_setting_groups(
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == QWEN4_GROUPS)
         assert (models_list.get_setting_groups('owner/unknown')
                 == TRANSFORMERS_GROUPS)
 
@@ -214,7 +234,8 @@ class TestGetSettingGroups:
         from auto_captioning.settings_group import SHARED_GROUPS, \
             SettingGroup
         for groups in (TRANSFORMERS_GROUPS, PIXAI_TAGGER_GROUPS,
-                       WD_TAGGER_GROUPS, LLAMA_GROUPS, QWEN38_GROUPS):
+                       WD_TAGGER_GROUPS, LLAMA_GROUPS, QWEN38_GROUPS,
+                       QWEN4_GROUPS):
             assert groups
         # Regression (n1): the group values are the user-visible labels
         # (`_register` renders `group.value` as the row label) — this one
@@ -232,89 +253,40 @@ class TestGetSettingGroups:
         assert SettingGroup.TAGGER in PIXAI_TAGGER_GROUPS
         assert SettingGroup.SEED in LLAMA_GROUPS
         assert SettingGroup.SEED not in TRANSFORMERS_GROUPS
-        # The llama.cpp load/thinking rows: shown for both llama models,
-        # and the reasoning-effort row is Qwen 3.8 only.
+        # The llama.cpp load rows: shown for all three llama models.
         for group in (SettingGroup.N_CTX, SettingGroup.GPU_LAYERS,
-                      SettingGroup.KV_CACHE_TYPE,
-                      SettingGroup.ENABLE_THINKING):
+                      SettingGroup.KV_CACHE_TYPE):
             assert group in LLAMA_GROUPS
             assert group in QWEN38_GROUPS
+            assert group in QWEN4_GROUPS
             assert group not in TRANSFORMERS_GROUPS
             assert group not in WD_TAGGER_GROUPS
             assert group not in PIXAI_TAGGER_GROUPS
+        # The thinking checkbox: the Qwen 3.8 shows it; Qwen4 does not
+        # (its effort list includes `off`, so the effort row alone is the
+        # thinking control).
+        assert SettingGroup.ENABLE_THINKING in LLAMA_GROUPS
+        assert SettingGroup.ENABLE_THINKING in QWEN38_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in QWEN4_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in TRANSFORMERS_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in WD_TAGGER_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in PIXAI_TAGGER_GROUPS
+        # The reasoning-effort row: the Qwen models only.
         assert SettingGroup.REASONING_EFFORT in QWEN38_GROUPS
+        assert SettingGroup.REASONING_EFFORT in QWEN4_GROUPS
         assert SettingGroup.REASONING_EFFORT not in LLAMA_GROUPS
+        # The n-gram table choice: Qwen4 only.
+        assert SettingGroup.NGRAM_TABLE in QWEN4_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in LLAMA_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in QWEN38_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in TRANSFORMERS_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in WD_TAGGER_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in PIXAI_TAGGER_GROUPS
         # The llama rows are advanced (hidden behind the toggle); the
-        # thinking checkbox is a basic row.
+        # thinking checkbox and the effort/n-gram rows are basic rows.
         for group in (SettingGroup.N_CTX, SettingGroup.GPU_LAYERS,
                       SettingGroup.KV_CACHE_TYPE):
             assert group.is_advanced
         assert not SettingGroup.ENABLE_THINKING.is_advanced
         assert not SettingGroup.REASONING_EFFORT.is_advanced
-
-
-# --- _import_llama_model -------------------------------------------------------------
-
-
-class TestLlamaImportReword:
-
-    def _fake_import_module(self, error: Exception):
-        import importlib
-
-        real_import_module = importlib.import_module
-
-        def fake_import_module(module_name, *args, **kwargs):
-            if module_name == 'auto_captioning.models.gemma_4':
-                raise error
-            return real_import_module(module_name, *args, **kwargs)
-
-        return fake_import_module
-
-    def test_cuda_runtime_error_is_reworded(self, monkeypatch):
-        import importlib
-
-        monkeypatch.setattr(
-            importlib, 'import_module', self._fake_import_module(
-                RuntimeError('libcudart.so.13: cannot open shared object '
-                             'file: No such file or directory')))
-        with pytest.raises(RuntimeError,
-                           match='Could not load the llama.cpp '
-                                 'captioning backend'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')
-
-    def test_oserror_variant_is_reworded_too(self, monkeypatch):
-        import importlib
-
-        monkeypatch.setattr(
-            importlib, 'import_module', self._fake_import_module(
-                OSError('libcublas.so.13: cannot open shared object file')))
-        with pytest.raises(RuntimeError,
-                           match='Could not load the llama.cpp '
-                                 'captioning backend'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')
-
-    def test_unrelated_runtime_error_is_reworded_when_it_mentions_libs(
-            self, monkeypatch):
-        # The rewording triggers on the message content, not the type.
-        import importlib
-
-        monkeypatch.setattr(
-            importlib, 'import_module', self._fake_import_module(
-                RuntimeError('failed to load shared library "libllama.so"')))
-        with pytest.raises(RuntimeError,
-                           match='Could not load the llama.cpp '
-                                 'captioning backend'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')
-
-    def test_other_errors_are_reraised_unchanged(self, monkeypatch):
-        import importlib
-
-        error = ValueError('some unrelated failure')
-        monkeypatch.setattr(importlib, 'import_module',
-                            self._fake_import_module(error))
-        with pytest.raises(ValueError, match='some unrelated failure'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')
+        assert not SettingGroup.NGRAM_TABLE.is_advanced

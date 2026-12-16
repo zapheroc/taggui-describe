@@ -1,20 +1,20 @@
-import importlib
-
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
 from auto_captioning.settings_group import (LLAMA_GROUPS, PIXAI_TAGGER_GROUPS,
-                                            QWEN38_GROUPS, SettingGroup,
-                                            TRANSFORMERS_GROUPS,
+                                            QWEN38_GROUPS, QWEN4_GROUPS,
+                                            SettingGroup, TRANSFORMERS_GROUPS,
                                             WD_TAGGER_GROUPS)
 
 # The model classes are deliberately *not* imported at module level. Importing
 # a model class pulls in its backend's heavy libraries (transformers + torch,
-# onnxruntime, llama_cpp, bitsandbytes, ...), and `widgets/auto_captioner.py`
-# imports this module at app startup to populate the model combo box. Keeping
-# the imports out of module scope means a browsing/tagging session that never
+# onnxruntime, bitsandbytes, ...), and `widgets/auto_captioner.py` imports
+# this module at app startup to populate the model combo box. Keeping the
+# imports out of module scope means a browsing/tagging session that never
 # captions loads none of those libraries. `get_model_class` below imports each
 # model lazily, and only the one actually selected, so each captioner loads
 # only its own libraries (e.g. the WD Tagger loads onnxruntime but not
-# transformers).
+# transformers). The three llama.cpp models are the exception: their classes
+# import the `llama-server` backend, which is stdlib-only (the server binary
+# is a separate process), so they load nothing heavy either.
 MODELS = [
     'fancyfeast/llama-joycaption-beta-one-hf-llava',
     'microsoft/Florence-2-large-ft',
@@ -56,37 +56,9 @@ MODELS = [
     'Salesforce/blip2-flan-t5-xxl',
     'microsoft/kosmos-2-patch14-224',
     'llmfan46/gemma-4-31B-it-uncensored-heretic',
-    'HauhauCS/Qwen3.8-27B-Uncensored'
+    'HauhauCS/Qwen3.8-27B-Uncensored',
+    'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'
 ]
-
-
-def _import_llama_model(module_name: str,
-                        class_name: str) -> type[AutoCaptioningModel]:
-    """Import a llama.cpp-based model class.
-
-    If the import fails because a shared library could not be loaded (the
-    missing/unloadable CUDA runtime libraries that
-    `utils/cuda_preload.py` guards against — llama-cpp-python 0.3.x raises
-    this as a `RuntimeError`), reword it into an actionable message. Any
-    other error is re-raised unchanged, so real import bugs still surface
-    with their original traceback.
-    """
-    try:
-        module = importlib.import_module(module_name)
-    except (RuntimeError, OSError) as error:
-        message = str(error)
-        if ('shared library' in message
-                or 'libcudart' in message
-                or 'libcublas' in message):
-            raise RuntimeError(
-                'Could not load the llama.cpp captioning backend: '
-                f'{message}\n'
-                'The CUDA runtime libraries are missing or cannot be loaded '
-                'in this environment. Reinstall the dependencies '
-                '(`pip install -r requirements.txt`) and restart the app; '
-                'see the README for installation instructions.') from error
-        raise
-    return getattr(module, class_name)
 
 
 def get_model_class(model_id: str) -> type[AutoCaptioningModel]:
@@ -139,10 +111,18 @@ def get_model_class(model_id: str) -> type[AutoCaptioningModel]:
     if 'wd' in lowercase_model_id and 'tagger' in lowercase_model_id:
         from auto_captioning.models.wd_tagger import WdTagger
         return WdTagger
+    # The three llama.cpp models run through the `llama-server` backend,
+    # which never imports `llama_cpp` (the server binary is a separate
+    # process) — these branches load nothing heavy either.
     if 'gemma-4-31b' in lowercase_model_id:
-        return _import_llama_model('auto_captioning.models.gemma_4', 'Gemma4')
+        from auto_captioning.models.gemma_4 import Gemma4
+        return Gemma4
     if 'qwen3.8' in lowercase_model_id:
-        return _import_llama_model('auto_captioning.models.qwen_3_8', 'Qwen38')
+        from auto_captioning.models.qwen_3_8 import Qwen38
+        return Qwen38
+    if 'qwen4' in lowercase_model_id:
+        from auto_captioning.models.qwen_4 import Qwen4
+        return Qwen4
     # Unknown models default to the generic transformers backend, which can
     # load any Hugging Face repo or local model directory.
     from auto_captioning.transformers_captioning_model import (
@@ -185,5 +165,7 @@ def get_setting_groups(model_id: str) -> set[SettingGroup]:
         return LLAMA_GROUPS
     if 'qwen3.8' in lowercase_model_id:
         return QWEN38_GROUPS
+    if 'qwen4' in lowercase_model_id:
+        return QWEN4_GROUPS
     # Unknown models default to the generic transformers backend.
     return TRANSFORMERS_GROUPS
