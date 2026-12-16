@@ -701,6 +701,22 @@ The `Tools` menu contains `Export Images...` (see
 [Export Images](#export-images)) and `Find Duplicates...` (see
 [Find Duplicates](#find-duplicates)).
 
+### Customizing keyboard shortcuts
+
+Every keyboard shortcut in the app can be changed. Open `File` -> `Settings`,
+then the `Keyboard shortcuts` row's `Configure...` button, to open the
+**Keyboard Shortcuts** window — a list of every action with its current
+shortcut and its default:
+
+- Type a new key combination to change an action, or press **+ Add binding**
+  to give one action more than one shortcut (the ✕ beside an entry removes it).
+- **Reset** returns an action to its default; **Clear** leaves it unbound.
+- **Reset All to Defaults** restores the whole list after a confirmation.
+
+Nothing is stored until you press **Save**, which checks that no two actions
+share a key. Your choices take effect immediately (no restart is needed) and
+are remembered between sessions.
+
 ## Tag and description storage
 
 By default, TagGUI stores each image's tags and description in a local SQLite
