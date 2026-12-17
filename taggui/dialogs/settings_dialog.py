@@ -472,11 +472,17 @@ class SettingsDialog(QDialog):
         cache_layout.addWidget(clear_thumbnail_cache_button, 1, 1,
                                 Qt.AlignmentFlag.AlignLeft)
 
-        # Give every section the same column-0 minimum width (the widest
-        # label plus a little breathing room) so the labels' right edges —
-        # and the values' left edges — line up across sections, like the
-        # single shared column of the old single-grid layout.
+        # Give every section the same column minimums so the labels' right
+        # edges — and the values' left edges — line up across sections, like
+        # the single shared columns of the old single-grid layout: column 0
+        # the widest label plus a little breathing room, column 1 the widest
+        # value's minimum. Column 1 is forced to that common minimum on every
+        # section rather than left to each section's own contents: at the
+        # default width the grid is exactly as wide as the widest section needs
+        # (the 400px line edits), so a section of narrow values would spend its
+        # spare width growing column 0 past the wide-value sections'.
         label_width = 0
+        value_width = 0
         for section in self.sections:
             grid = section.grid_layout
             for row in range(grid.rowCount()):
@@ -484,8 +490,13 @@ class SettingsDialog(QDialog):
                 if item is not None and item.widget() is not None:
                     label_width = max(label_width,
                                       item.widget().sizeHint().width())
+                value_item = grid.itemAtPosition(row, 1)
+                if value_item is not None:
+                    value_width = max(value_width,
+                                      value_item.minimumSize().width())
         for section in self.sections:
             section.grid_layout.setColumnMinimumWidth(0, label_width + 12)
+            section.grid_layout.setColumnMinimumWidth(1, value_width)
 
         # Keep the sections at the top when the viewport is taller than
         # their content (the warning label hidden).

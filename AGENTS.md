@@ -1287,10 +1287,12 @@ bindings.
   General, Images Pane, Multi-Image Preview, Tags, Auto-Captioning, Storage,
   Thumbnail Cache (`SettingsDialog.sections`). A new setting belongs to the
   matching section's grid — label in column 0 (right-aligned), value in
-  column 1 (left-aligned); the dialog aligns the sections' label columns
-  after construction (`setColumnMinimumWidth(0, ...)` from the widest label),
-  so no manual width is needed. Do not put an `addStretch()` inside a nested
-  layout in a section grid — when the dialog is widened, QGridLayout gives
+  column 1 (left-aligned); the dialog gives every section the same column
+  minimums after construction (`setColumnMinimumWidth` — column 0 from the
+  widest label, column 1 from the widest value's minimum width), so the
+  labels' right edges and the values' left edges line up across sections at any
+  width, and no manual width is needed. Do not put an `addStretch()` inside a
+  nested layout in a section grid — when the dialog is widened, QGridLayout gives
   the whole extra width to that column and column 0 stays at its minimum,
   breaking the cross-section alignment (the Storage button row deliberately
   has none; its buttons stay left-aligned without it). The sections sit in a

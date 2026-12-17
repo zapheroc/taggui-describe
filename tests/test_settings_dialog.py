@@ -92,22 +92,9 @@ def test_the_dialog_is_resizable_within_safe_minimums(make_dialog):
     assert dialog.maximumHeight() > dialog.height()
 
 
-def test_every_section_aligns_its_columns_when_the_dialog_is_widened(
-        make_dialog):
-    # Regression: a stretch item inside a nested layout (the database
-    # location buttons) made QGridLayout give the whole extra width to
-    # Storage's column 1 — column 0 stayed at its minimum — so the Storage
-    # labels and values stopped lining up with the other sections once the
-    # dialog was widened. At the default width the bug was invisible;
-    # widened, every section must split the extra width the same way: all
-    # labels' right edges and all values' left edges equal.
-    dialog = make_dialog()
-    dialog.show()
-    QApplication.processEvents()
-    dialog.resize(1500, 900)
-    QApplication.processEvents()
-    # Guard against a vacuous pass: the resize must have actually taken.
-    assert dialog.width() > dialog.minimumWidth() + 200
+def _assert_sections_columns_align(dialog: SettingsDialog) -> None:
+    """Every section's labels' right edges and values' left edges are equal —
+    the sections' columns line up."""
     label_edges: list[int] = []
     value_xs: list[int] = []
     for grid in _section_grids(dialog):
@@ -130,6 +117,25 @@ def test_every_section_aligns_its_columns_when_the_dialog_is_widened(
                     value_xs.append(first.widget().x())
     assert len(set(label_edges)) == 1
     assert len(set(value_xs)) == 1
+
+
+def test_every_section_aligns_its_columns_at_every_width(make_dialog):
+    # Every section's labels' right edges and values' left edges must line up
+    # at any width. Two things broke this before: a stretch item inside a
+    # nested layout handed QGridLayout the whole extra width for column 1 when
+    # the dialog was widened (Storage drifted out), and sections of narrow
+    # values grew column 0 further than the sections with the wide (400px)
+    # line edits at the default width. Both are fixed by giving every section
+    # the same column minimums.
+    dialog = make_dialog()
+    dialog.show()
+    QApplication.processEvents()
+    _assert_sections_columns_align(dialog)
+    dialog.resize(1500, 900)
+    QApplication.processEvents()
+    # Guard against a vacuous pass: the resize must have actually taken.
+    assert dialog.width() > dialog.minimumWidth() + 200
+    _assert_sections_columns_align(dialog)
 
 
 def test_the_grid_cells_hold_at_most_one_item(make_dialog):
