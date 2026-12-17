@@ -751,6 +751,110 @@ def test_delete_tags_hotkey_fires_window_wide(load_window_images, qtbot):
     assert window.image_tag_list_model.stringList() == []
 
 
+# --- Open In Folder (context-menu action + hotkey) --------------------------------
+
+def test_open_in_folder_menu_placement_and_hotkey(load_window_images):
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    view = window.image_list.list_view
+    menu_texts = [action.text() for action in view.context_menu.actions()]
+    # It sits right behind 'Open Image in Default App'.
+    assert (menu_texts.index('Open In Folder')
+            == menu_texts.index('Open Image in Default App') + 1)
+    assert view.open_in_folder_action.shortcut().toString() == 'Ctrl+Shift+O'
+
+
+def test_open_in_folder_needs_an_image_not_a_selection(load_window_images):
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    view = window.image_list.list_view
+    # A right press does not change the selection (Qt only alters it on a left
+    # press), so the action targets the row the menu was opened on and must not
+    # depend on the selection — it stays visible with nothing selected.
+    view.selectionModel().clearSelection()
+    view.update_context_menu_actions()
+    assert view.open_in_folder_action.isVisible()
+
+
+def test_open_in_folder_is_hidden_for_an_empty_list(load_window_images):
+    window = load_window_images(lambda d: [])
+    view = window.image_list.list_view
+    view.update_context_menu_actions()
+    assert not view.open_in_folder_action.isVisible()
+
+
+def test_open_in_folder_launches_the_file_manager_for_the_clicked_image(
+        load_window_images, monkeypatch):
+    import widgets.image_list as image_list_module
+    window = load_window_images(lambda d: [make_image(d / 'a.png'),
+                                           make_image(d / 'b.png')])
+    view = window.image_list.list_view
+    calls = []
+    # The name binding the widget module actually uses, not the definition site
+    # (its module-level `from ... import` shadowing).
+    monkeypatch.setattr(image_list_module, 'open_in_file_manager',
+                        lambda path: calls.append(path) or True)
+    # The image the menu was opened on wins over the selection: right-clicking
+    # b.png while a.png is selected shows b.png. (`_context_menu_image` is what
+    # `contextMenuEvent` stores.)
+    view._context_menu_image = window.image_list_model.images[1]
+    view.open_in_folder()
+    assert calls == [window.image_list_model.images[1].path]
+    # With no menu open (the hotkey path) it is the current image.
+    view._context_menu_image = None
+    view.open_in_folder()
+    assert calls == [window.image_list_model.images[1].path,
+                     window.image_list_model.images[0].path]
+
+
+def test_open_in_folder_hotkey_does_not_reuse_a_closed_menus_image(
+        load_window_images, monkeypatch, qtbot):
+    import widgets.image_list as image_list_module
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QContextMenuEvent
+    window = load_window_images(lambda d: [make_image(d / 'a.png'),
+                                           make_image(d / 'b.png')])
+    view = window.image_list.list_view
+    calls = []
+    monkeypatch.setattr(image_list_module, 'open_in_file_manager',
+                        lambda path: calls.append(path) or True)
+    # Right-click b.png: the menu opens on it and the menu actions read that
+    # image while it is open. The menu is closed by a timer (its `exec_` runs
+    # a nested event loop, which is where the timer fires).
+    seen_during_menu = []
+
+    def close_the_menu():
+        seen_during_menu.append(view._context_menu_image)
+        # Picking the action from the open menu still acts on the menu's
+        # image ...
+        view.open_in_folder_action.trigger()
+        view.context_menu.close()
+
+    QTimer.singleShot(0, close_the_menu)
+    rect = view.visualRect(window.proxy_image_list_model.index(1, 0))
+    event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, rect.center(),
+                              view.mapToGlobal(rect.center()))
+    view.contextMenuEvent(event)
+    assert seen_during_menu == [window.image_list_model.images[1]]
+    assert calls == [window.image_list_model.images[1].path]
+    # The stored image must not outlive the menu: the hotkey has no menu open,
+    # so it acts on the current image (still a.png — only the menu event was
+    # simulated, not a right press), not on the last menu's image.
+    view.open_in_folder()
+    assert calls == [window.image_list_model.images[1].path,
+                     window.image_list_model.images[0].path]
+
+
+def test_open_in_folder_hotkey_fires(load_window_images, monkeypatch, qtbot):
+    import widgets.image_list as image_list_module
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    view = window.image_list.list_view
+    calls = []
+    monkeypatch.setattr(image_list_module, 'open_in_file_manager',
+                        lambda path: calls.append(path) or True)
+    view.setFocus()
+    qtbot.keyClick(view, Qt.Key.Key_O, Qt.ControlModifier | Qt.ShiftModifier)
+    assert calls == [window.image_list_model.images[0].path]
+
+
 # --- Auto-Captioner run start / finish ------------------------------------------
 
 def test_generate_captions_with_no_selection_starts_nothing(main_window):
@@ -901,3 +1005,40 @@ def test_select_image_paths_makes_the_first_match_current(load_window_images):
     assert [index.row() for index in selection_model.selectedRows()] == [1, 2]
     proxy = model.proxy_image_list_model
     assert selection_model.currentIndex() == proxy.index(1, 0)
+
+
+# --- Preview zoom: reset when the current image changes -------------------------
+
+def test_selecting_a_new_image_resets_the_preview_zoom(load_window_images):
+    """Regression: the preview zoom must not carry over between images.
+
+    `ImageViewer.load_image` is connected to `QItemSelectionModel.currentChanged`,
+    which emits TWO arguments (current, previous). `preserve_view` is the slot's
+    second parameter, so if it were positional, PySide6 would pass the *previous*
+    index into it — and an invalid QModelIndex is still truthy — making
+    `not preserve_view` always False and skipping the zoom reset on every
+    selection change: the previous image's zoom would be kept and could crop the
+    new one without it being apparent. `preserve_view` is keyword-only, so the
+    signal fills only `current`.
+    """
+    window = load_window_images(
+        lambda d: [make_image(d / 'a.png'), make_image(d / 'b.png')])
+    viewer = window.image_viewer
+    # `zoom_image` is a no-op until the current image has decoded (it checks
+    # `original_pixmap`), so wait for the first image's full-resolution load.
+    _process_until(lambda: not viewer.image_label.original_pixmap.isNull())
+    viewer.zoom_image(240)  # two wheel notches in
+    assert viewer.zoom_factor > 1.0
+    # Moving to a different image resets the zoom (and the scroll) to fit.
+    window.image_list_selection_model.setCurrentIndex(
+        window.proxy_image_list_model.index(1, 0),
+        QItemSelectionModel.SelectionFlag.ClearAndSelect)
+    assert viewer.zoom_factor == 1.0
+    # The Find Duplicates preview opts in to keeping the view across a group,
+    # so `preserve_view=True` must still suppress the reset.
+    _process_until(lambda: not viewer.image_label.original_pixmap.isNull())
+    viewer.zoom_image(240)
+    assert viewer.zoom_factor > 1.0
+    viewer.load_image(window.proxy_image_list_model.index(1, 0),
+                      preserve_view=True)
+    assert viewer.zoom_factor > 1.0
