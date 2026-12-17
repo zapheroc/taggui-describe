@@ -1281,6 +1281,26 @@ bindings.
   (`taggui/utils/settings_widgets.py`) auto-persist their value to QSettings
   under a string key. Defaults are declared either inline (widget
   constructor) or in `DEFAULT_SETTINGS` in `utils/settings.py`.
+- The Settings dialog's layout: the rows live in card-style sections
+  (`SettingsSection` in `dialogs/settings_dialog.py` — a centered bold
+  title over its own grid, like taggui-plus's settings menu), in the order
+  General, Images Pane, Multi-Image Preview, Tags, Auto-Captioning, Storage,
+  Thumbnail Cache (`SettingsDialog.sections`). A new setting belongs to the
+  matching section's grid — label in column 0 (right-aligned), value in
+  column 1 (left-aligned); the dialog aligns the sections' label columns
+  after construction (`setColumnMinimumWidth(0, ...)` from the widest label),
+  so no manual width is needed. Do not put an `addStretch()` inside a nested
+  layout in a section grid — when the dialog is widened, QGridLayout gives
+  the whole extra width to that column and column 0 stays at its minimum,
+  breaking the cross-section alignment (the Storage button row deliberately
+  has none; its buttons stay left-aligned without it). The sections sit in a
+  scroll area with the restart warning fixed below it. Both dimensions are
+  user-resizable within safe bounds: the width down to the content widget's
+  `minimumSizeHint()` plus room for the vertical scrollbar (the scroll area's
+  own size hint reports the viewport size, not the content's — shrinking
+  below that would clip the rows), the height down to one section card plus
+  the warning; the height starts capped to the available screen height, so
+  the dialog fits a smaller monitor by default.
 - The auto-captioner's per-model settings (prompt, device, seed, temperature,
   ...) are also persisted this way, keyed by the widget key strings in
   `auto_captioner.py`.
