@@ -232,8 +232,11 @@ def platform_key() -> str:
     """This machine's platform key: `linux-x64`, `win-x64`, `macos-arm64`
     or `macos-x64`.
 
-    Other architectures have no managed binaries — the error points at
-    the custom-path setting instead of failing obscurely later.
+    Other architectures are not supported by the installer — the error
+    points at the custom-path setting instead of failing obscurely later.
+    (The pinned release does carry arm64 assets for Linux/Windows, but
+    the installer's patterns and pin do not cover them yet; the error
+    must not claim they do not exist.)
     """
     machine = platform.machine().lower()
     if sys.platform == 'darwin':
@@ -244,22 +247,22 @@ def platform_key() -> str:
         if machine in ('x86_64', 'amd64'):
             return 'macos-x64'
         raise RuntimeError(
-            f'No managed llama.cpp binaries exist for {machine}. Set a '
-            'custom llama-server path (the "llama-server binary path" '
-            'setting) instead.')
+            f'The installer provides no managed llama.cpp binaries for '
+            f'{machine}. Set a custom llama-server path (the '
+            '"llama-server binary path" setting) instead.')
     if machine not in ('x86_64', 'amd64'):
         raise RuntimeError(
-            f'No managed llama.cpp binaries exist for {machine}. Set a '
-            'custom llama-server path (the "llama-server binary path" '
-            'setting) instead.')
+            f'The installer provides no managed llama.cpp binaries for '
+            f'{machine}. Set a custom llama-server path (the '
+            '"llama-server binary path" setting) instead.')
     if sys.platform == 'linux':
         return 'linux-x64'
     if sys.platform == 'win32':
         return 'win-x64'
     raise RuntimeError(
-        f'No managed llama.cpp binaries exist for {sys.platform}. Set a '
-        'custom llama-server path (the "llama-server binary path" '
-        'setting) instead.')
+        f'The installer provides no managed llama.cpp binaries for '
+        f'{sys.platform}. Set a custom llama-server path (the '
+        '"llama-server binary path" setting) instead.')
 
 
 # --- Release assets ------------------------------------------------------------

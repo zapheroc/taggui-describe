@@ -64,11 +64,13 @@ class AutoCaptioningModel(ABC):
         return prompt
 
     def get_image_prompt(self, image: Image) -> str | None:
-        if self.prompt:
-            image_prompt = self.replace_template_variables(self.prompt, image)
-        else:
+        if not self.prompt:
+            # Keep the *raw* default in `self.prompt`: the template
+            # variables are substituted per image below, never baked into
+            # the stored prompt (the next image has a different name, tags
+            # and directory).
             self.prompt = self.get_default_prompt()
-            image_prompt = self.prompt
+        image_prompt = self.replace_template_variables(self.prompt, image)
         # TODO: Gemma should use format prompt to format the prompt
         image_prompt = self.format_prompt(image_prompt)
         return image_prompt

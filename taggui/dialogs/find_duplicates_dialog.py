@@ -80,6 +80,8 @@ from utils.settings import DEFAULT_SETTINGS, get_settings
 from utils.settings_widgets import (FocusedScrollSettingsComboBox,
                                     FocusedScrollSettingsSlider,
                                     SettingsBigCheckBox)
+from utils.shortcut_manager import (DEFAULT_SHORTCUT_SPECS,
+                                    normalize_shortcut_sequences)
 from utils.utils import get_confirmation_dialog_reply, pluralize
 from widgets.image_list import move_images_to_folder, trash_images
 from widgets.image_viewer import ImageViewer
@@ -245,9 +247,13 @@ class _DuplicateCard(QFrame):
         self._preview_zone = widget
 
     def mousePressEvent(self, event):
+        # The zone check compares in the CARD's coordinates (Qt maps an
+        # ignored child press to the parent's), so the zone's rect must be
+        # its `geometry()` (its position in the card) — its `rect()` is
+        # local and starts at (0,0) wherever the zone sits.
         if (event.button() == Qt.MouseButton.LeftButton
                 and (self._preview_zone is None
-                     or not self._preview_zone.rect().contains(
+                     or not self._preview_zone.geometry().contains(
                          event.position().toPoint()))):
             shift = bool(
                 event.modifiers()
@@ -979,13 +985,19 @@ def _card_cache_key(image: Image) -> str:
 
 class FindDuplicatesDialog(QDialog):
     def __init__(self, parent, image_list_model: ImageListModel,
-                 reload_callback, select_paths_callback=None):
+                 reload_callback, select_paths_callback=None,
+                 shortcut_manager=None):
         super().__init__(parent)
         # The dialog is opened afresh every time, so free it when it closes.
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.image_list_model = image_list_model
         self.reload_callback = reload_callback
         self.select_paths_callback = select_paths_callback
+        # The central shortcut manager (passed by the main window), so the
+        # group preview's zoom/reset bindings follow the user's configured
+        # sequences; None (standalone construction) falls back to the
+        # catalog defaults (see `_PreviewDialog._zoom_sequences`).
+        self.shortcut_manager = shortcut_manager
         self.settings = get_settings()
         # The similarity accessors are storage-agnostic module functions
         # taking the database path (both backends expose `db_path`; in
@@ -2415,23 +2427,50 @@ class FindDuplicatesDialog(QDialog):
                 kept.add(image.path)
         return kept
 
-    def _forget_kept_picks(self, content_hashes) -> None:
-        """Forget the remembered picks of the given images (their files
-        were deleted or moved away by a destructive action), so a stale
+    def _forget_kept_picks(self, removed_paths) -> None:
+        """Forget the remembered picks of the images whose files a
+        destructive action removed (deleted or moved away), so a stale
         decision does not resurface if a byte-identical file is loaded
         later. Updates the in-memory `_kept_picks` and the database.
+
+        Only the files that were actually removed are forgotten (a
+        partially failed action leaves the rest alone), and a content
+        keeps its decision while a copy of that content survives and is
+        kept: picks are stored per content hash and a group can hold
+        several byte-identical copies sharing one decision (see
+        `_persist_group_kept`), so removing one copy does not make the
+        content's decision stale.
 
         Near Duplicates mode only: in Duplicates mode no picks are stored,
         and deleting one exact copy does not invalidate a pick about the
         other surviving copies of the same content."""
         if self.mode != MODE_NEAR_DUPPLICATES:
             return
-        content_hashes = [hash for hash in content_hashes if hash is not None]
-        if not content_hashes:
+        removed_paths = set(removed_paths)
+        if not removed_paths:
             return
-        remove_similarity_kept(self.db_path, content_hashes)
-        for hash in content_hashes:
-            self._kept_picks.pop(hash, None)
+        lookup = self._image_lookup()
+        removed_hashes = set()
+        for path in removed_paths:
+            entry = lookup.get(path)
+            if entry is not None and entry[1].content_hash is not None:
+                removed_hashes.add(entry[1].content_hash)
+        if not removed_hashes:
+            return
+        surviving_kept_hashes = {
+            image.content_hash
+            for path, (_row, image) in lookup.items()
+            if image.content_hash is not None
+            and path not in removed_paths
+            and path in self._kept_images
+        }
+        hashes = [content_hash for content_hash in removed_hashes
+                  if content_hash not in surviving_kept_hashes]
+        if not hashes:
+            return
+        remove_similarity_kept(self.db_path, hashes)
+        for content_hash in hashes:
+            self._kept_picks.pop(content_hash, None)
 
     def _restore_keeper_selections(self):
         """Re-apply the kept images (see `_record_group_kept`) to the
@@ -3060,7 +3099,8 @@ class FindDuplicatesDialog(QDialog):
                          self._card_relation_text(m, group)[0]
                          for m in group.members}
         dialog = _PreviewDialog(self, keep_widgets, index,
-                                self._thumbnails, self._stats, relations)
+                                self._thumbnails, self._stats, relations,
+                                shortcut_manager=self.shortcut_manager)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         # The preview holds this group's keep widgets: a model-change
         # regroup that rebuilt the boxes underneath it would destroy them,
@@ -3316,9 +3356,9 @@ class FindDuplicatesDialog(QDialog):
         if not deleted:
             self.status_label.setText('Nothing was deleted.')
             return
-        # The deleted images' remembered picks are stale: forget them so a
+        # The deleted files' remembered picks are stale: forget them so a
         # byte-identical file loaded later starts from its default state.
-        self._forget_kept_picks(member.content_hash for member in targets)
+        self._forget_kept_picks(deleted)
         # Until the directory reload (started by the finish method) drops
         # these paths from the model, a regroup must not resurrect them
         # (see `_pending_removed_paths`).
@@ -3383,9 +3423,9 @@ class FindDuplicatesDialog(QDialog):
         if not moved:
             self.status_label.setText('Nothing was moved.')
             return
-        # The moved images' remembered picks are stale: forget them so a
+        # The moved files' remembered picks are stale: forget them so a
         # byte-identical file loaded later starts from its default state.
-        self._forget_kept_picks(member.content_hash for member in targets)
+        self._forget_kept_picks(moved)
         # Until the directory reload (started by the finish method) drops
         # these paths from the model, a regroup must not resurrect them
         # (see `_pending_removed_paths`).
@@ -4032,7 +4072,7 @@ class _PreviewDialog(QDialog):
     """
 
     def __init__(self, parent, keep_widgets, index, thumbnails=None,
-                 stats=None, relations=None):
+                 stats=None, relations=None, shortcut_manager=None):
         super().__init__(parent)
         # The widgets are shared with the results list (a keep toggle here
         # toggles the matching card's widget); the member is normalized to
@@ -4042,6 +4082,9 @@ class _PreviewDialog(QDialog):
         self.keep_widgets = [(widget, _member_image(member))
                              for widget, member in keep_widgets]
         self.index = index
+        # The central shortcut manager (None -> the catalog defaults for
+        # the zoom/reset bindings; see `_zoom_sequences`).
+        self._shortcut_manager = shortcut_manager
         self._grid = False
         self._was_maximized = False
         self._zoomed_at_double_click = False
@@ -4133,25 +4176,43 @@ class _PreviewDialog(QDialog):
             own_keys.append(sequence.toString())
             if slot is not None:
                 QShortcut(sequence, self).activated.connect(slot)
-        # The main window's zoom keys (hard-coded in MainWindow) work here
-        # too. A key is never bound twice, since Qt ignores a key that two
-        # shortcuts share.
-        for sequence, slot in (
-                (QKeySequence('Ctrl+0'), self.viewer.reset_view),
-                (QKeySequence('Ctrl++'), self.viewer.zoom_in),
-                (QKeySequence('Ctrl+='), self.viewer.zoom_in),
-                (QKeySequence('Ctrl+-'), self.viewer.zoom_out)):
-            text = sequence.toString()
-            if sequence.isEmpty() or text in own_keys:
-                continue
-            own_keys.append(text)
-            QShortcut(sequence, self).activated.connect(slot)
+        # The preview binds its own copies of the main window's zoom/reset
+        # bindings: the manager's `QShortcut`s are parented to the main
+        # window (window-wide context) and do not reach this separate
+        # top-level window. The sequences come from the manager, so a user
+        # rebind of `zoom_in` / `zoom_out` / `reset_image_zoom` is followed
+        # here too (with no manager, the catalog defaults). A key is never
+        # bound twice, since Qt ignores a key that two shortcuts share.
+        for shortcut_id, slot in (
+                ('reset_image_zoom', self.viewer.reset_view),
+                ('zoom_in', self.viewer.zoom_in),
+                ('zoom_out', self.viewer.zoom_out)):
+            for sequence in self._zoom_sequences(shortcut_id):
+                text = sequence.toString()
+                if sequence.isEmpty() or text in own_keys:
+                    continue
+                own_keys.append(text)
+                QShortcut(sequence, self).activated.connect(slot)
 
         screen = self.screen() or QApplication.primaryScreen()
         available = screen.availableGeometry()
         self.resize(int(available.width() * 0.85),
                     int(available.height() * 0.85))
         self._show_current()
+
+    def _zoom_sequences(self, shortcut_id: str) -> list[QKeySequence]:
+        """The key sequences for one zoom binding, as `QKeySequence`s: the
+        manager's resolved sequences when a manager is available (so a user
+        rebind of the binding is followed here too), otherwise the catalog
+        defaults (standalone construction)."""
+        if self._shortcut_manager is not None:
+            return self._shortcut_manager.sequences_for(shortcut_id)
+        for spec in DEFAULT_SHORTCUT_SPECS:
+            if spec.id == shortcut_id:
+                return [QKeySequence(sequence)
+                        for sequence in normalize_shortcut_sequences(
+                            spec.defaults)]
+        return []
 
     @staticmethod
     def _make_overlay(parent) -> QFrame:

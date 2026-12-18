@@ -2414,6 +2414,11 @@ class ImageListModel(QAbstractListModel):
         # Batch Reorder dialog's split keeps them for text like ",,"), so
         # never move them.
         tags_to_move = [tag for tag in tags_to_move if tag]
+        # A repeated entry would multiply an image's copies of the tag (the
+        # loop below moves `count(tag)` copies per occurrence), so move each
+        # tag once — a dictionary keeps the order (the convention of
+        # `remove_duplicate_tags`).
+        tags_to_move = list(dict.fromkeys(tags_to_move))
         if not tags_to_move:
             return
         self.add_to_undo_stack(action_name='Move Tags to Front',

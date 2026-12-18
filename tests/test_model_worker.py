@@ -141,9 +141,26 @@ def test_it_applies_the_update_settings_request(fake_models):
     responses, _ = _run_worker([('update-settings', new_settings, '; '),
                                 ('shutdown',)])
     assert ('loaded',) in responses
+    # The ack the manager's reuse path waits for (a settings failure
+    # fails the run now, not later as "process died" — B-C4).
+    assert ('settings_updated',) in responses
     model = fake_models.instances[0]
     assert model.caption_settings is new_settings
     assert model.context.tag_separator == '; '
+
+
+def test_it_forces_the_hf_progress_bars_on(fake_models, monkeypatch):
+    # The worker's stdout/stderr are pipes (non-TTY), where tqdm
+    # auto-disables the byte-level download bars — leaving the outer
+    # "Fetching N files" bar stuck at 0% until the download finishes.
+    # `TQDM_POSITION=-1` forces the bars on so the console receives
+    # incremental progress updates (it renders them in place via its
+    # '\x1b[A' handling — see test_auto_captioner_console.py).
+    # Pre-set through monkeypatch so the worker's assignment is tracked
+    # and the test process's environment is restored afterwards.
+    monkeypatch.setenv('TQDM_POSITION', '0')
+    _run_worker([('shutdown',)])
+    assert os.environ['TQDM_POSITION'] == '-1'
 
 
 # --- The error paths -------------------------------------------------------------------

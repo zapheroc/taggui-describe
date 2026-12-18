@@ -8,8 +8,9 @@ The All Tags counter (the Fix 2 / Fix 4 guard):
   repeated tags are handled per occurrence
 - the All Tags view reset: immediate when idle, *deferred* (and coalesced
   into a single `flush_view_reset`) while a captioning run is in flight
-- `setData` (inline rename): the confirmation dialog, the no-op cases and
-  the `tags_renaming_requested` emission
+- `setData` (inline rename): the confirmation dialog, the no-op cases,
+  the `tags_renaming_requested` emission, and the capture-before-flush
+  order when a captioning run defers the view reset
 - `ProxyTagCounterModel`: the case-sensitive substring `filterAcceptsRow`
   and the `lessThan`-based sorts (frequency / name / length)
 
@@ -19,8 +20,8 @@ involved.
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, Qt
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QModelIndex, QItemSelectionModel, Qt
+from PySide6.QtWidgets import QMessageBox, QListView
 
 import models.tag_counter_model as tag_counter_model_module
 from models.proxy_tag_counter_model import ProxyTagCounterModel
@@ -176,8 +177,8 @@ class TestDeferViewReset:
         model.flush_view_reset()
         assert model.reset_count == 1
 
-    def test_set_data_flushes_a_pending_reset_first(self, qapp,
-                                                    stubbed_dialogs):
+    def test_set_data_applies_a_pending_reset(self, qapp,
+                                              stubbed_dialogs):
         model = _SpyTagCounterModel()
         model.count_tags([_image(['a'])])
         model.defer_view_reset = True
@@ -187,8 +188,8 @@ class TestDeferViewReset:
         model.all_tags_list = _FakeAllTagsList(model, [0])
         assert model.setData(model.index(0), 'renamed',
                              Qt.ItemDataRole.EditRole) is True
-        # The inline commit applied the deferred reset before reading the
-        # selected rows.
+        # The inline commit captured the selected rows first (the reset
+        # clears them), then applied the deferred reset.
         assert model.reset_count == 2
         assert model._view_reset_pending is False
 
@@ -301,6 +302,61 @@ class TestSetDataRename:
         # 10 or more selected tags: no per-tag listing.
         assert recorded[0][0] == 'Rename Tags'
         assert recorded[0][1] == 'Rename 12 instances of 12 tags to "gamma"?'
+
+
+class TestSetDataRenameDuringADeferredReset:
+    """The inline rename commit landing while a captioning run has deferred
+    the view reset. The reset clears the real list view's selection, so the
+    commit must capture the edited row's old tag and the selected tags
+    BEFORE flushing (the order the All Tags list's handlers use, see
+    `all_tags_editor.py`). Reading the selection after the flush saw
+    nothing and aborted the rename with an IndexError in `list_with_and`."""
+
+    def test_rename_sees_the_selection_the_reset_would_clear(
+            self, qapp, monkeypatch, stubbed_dialogs):
+        recorded = []
+
+        def confirm(title, question):
+            recorded.append((title, question))
+            return QMessageBox.StandardButton.Yes
+
+        monkeypatch.setattr(tag_counter_model_module,
+                            'get_confirmation_dialog_reply', confirm)
+        model = TagCounterModel()
+        model.count_tags([_image(['alpha', 'beta']), _image(['alpha'])])
+        # The real view stack: the source model behind the real proxy, in a
+        # real list view (the commit path the delegate drives).
+        proxy = ProxyTagCounterModel(model)
+        view = QListView()
+        view.setModel(proxy)
+        view.show()
+        model.all_tags_list = view
+        # A captioning run is in flight: the delta updates the counts and
+        # defers the view reset.
+        model.defer_view_reset = True
+        model.apply_tag_delta(['alpha', 'beta'], ['alpha', 'beta', 'gamma'])
+        assert model._view_reset_pending is True
+        # The user has the edited row selected (the inline editor's row is
+        # selected when its commit lands).
+        view.selectionModel().select(proxy.index(0, 0),
+                                     QItemSelectionModel.SelectionFlag
+                                     .ClearAndSelect)
+        assert view.selectedIndexes()
+        renames = []
+        model.tags_renaming_requested.connect(
+            lambda old_tags, new_tag: renames.append((old_tags, new_tag)))
+        # The commit goes through the proxy, as the delegate's commit path
+        # does (the proxy maps it to the source model's `setData`).
+        assert proxy.setData(proxy.index(0, 0), 'deltatag',
+                             Qt.ItemDataRole.EditRole) is True
+        # The selected tag survived the reset that cleared the selection.
+        assert renames == [(['alpha'], 'deltatag')]
+        assert recorded[0] == ('Rename Tag',
+                               'Rename 2 instances of tag "alpha" '
+                               'to "deltatag"?')
+        # The flush applied the pending reset — and with it the selection.
+        assert model._view_reset_pending is False
+        assert view.selectedIndexes() == []
 
 
 # --- ProxyTagCounterModel ----------------------------------------------------------

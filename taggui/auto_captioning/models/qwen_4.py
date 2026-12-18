@@ -8,9 +8,23 @@ from auto_captioning.settings_group import QWEN4_GROUPS, SettingGroup
 
 
 class Qwen4(LlamaServerCaptioningModel):
-    """Qwen4-35B-A3B (ISTA-DASLab GSQ-RCO, IQ3_XXS build) vision captioning
-    model, run through a `llama-server` subprocess (see the module docstring
-    of `llama_server_captioning_model.py`).
+    """Qwen4-35B-A3B (uncensored — tanarchy's edit of the ISTA-DASLab
+    GSQ-RCO IQ3_XXS quant) vision captioning model, run through a
+    `llama-server` subprocess (see the module docstring of
+    `llama_server_captioning_model.py`).
+
+    The uncensoring edit rewrites refusal directions out of the attention
+    writers (plus a CJK-only language fix in the output layer) — 28 tensors,
+    weights only, so the base model's embedded chat template and the
+    reasoning-effort behavior documented below carry over from it (still to
+    be verified against the GGUF on the first real run — see the TODOs in
+    this class).
+
+    The files come from two repositories: the model file from the uncensored
+    repo (`get_model_repo_id`), the vision projector and the n-gram tables
+    from the base repo (`get_support_repo_id`) — the derived repo does not
+    re-upload them (they are byte-for-byte the base's; the model card's
+    documented flow downloads them from the base repo).
 
     The model's n-gram embedding table is a separate GGUF that the Hub keeps
     under `ngram/` in two sizes — Q8_0 (~22 GB) and BF16 (~41 GB, the model
@@ -65,21 +79,29 @@ class Qwen4(LlamaServerCaptioningModel):
 
     @staticmethod
     def get_model_repo_id() -> str:
+        return 'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF'
+
+    @staticmethod
+    def get_support_repo_id() -> str | None:
+        # The derived repo ships only the model file — the mmproj and the
+        # n-gram tables are not re-uploaded with it (they are byte-for-byte
+        # the base repo's), so the download fetches them from there.
         return 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF'
 
     @staticmethod
     def get_model_file_name() -> str:
-        return 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'
+        return 'Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'
 
     @staticmethod
     def get_vision_file_name() -> str:
         return 'mmproj-Qwen4-35B-A3B-BF16.gguf'
 
     def get_ngram_file_name(self) -> str:
-        """The chosen n-gram table's repo path — an instance method because
+        """The chosen n-gram table's repo path (in the support repo — the
+        tables are the base repo's) — an instance method because
         the table size is a setting (`llama_settings` `ngram_table`, default
         BF16, the model card's recommendation; both file names are verified
-        against the repository's file list). An invalid value falls back to
+        against the support repo's file list). An invalid value falls back to
         the default."""
         table = self.llama_settings.get('ngram_table')
         if table not in QWEN4_NGRAM_TABLES:
@@ -88,7 +110,7 @@ class Qwen4(LlamaServerCaptioningModel):
 
     @staticmethod
     def get_second_shard_file_name() -> str:
-        return 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf'
+        return 'Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf'
 
     # --- Thinking: the effort body field ---------------------------------------
 

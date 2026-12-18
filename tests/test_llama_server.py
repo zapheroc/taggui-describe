@@ -48,7 +48,7 @@ from auto_captioning.settings_group import (LLAMA_GROUPS, QWEN38_GROUPS,
                                             QWEN4_GROUPS)
 from auto_captioning.worker_context import WorkerContext
 
-QWEN4_ID = 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'
+QWEN4_ID = 'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO'
 GEMMA4_ID = 'llmfan46/gemma-4-31B-it-uncensored-heretic'
 QWEN38_ID = 'HauhauCS/Qwen3.8-27B-Uncensored'
 
@@ -721,18 +721,28 @@ def test_find_free_port_returns_a_usable_port():
 class TestQwen4Class:
 
     def test_the_hub_layout(self):
-        # Verified against the repo's file list: the IQ3_XXS build's first
-        # shard, the shared mmproj, and the n-gram tables under `ngram/`
-        # (the chosen size is linked as the model's second shard on
-        # download).
+        # Verified against the two repositories' file lists: the IQ3_XXS
+        # build's first shard (the uncensored edit, the derived repo) and
+        # the shared mmproj + the n-gram tables under `ngram/` (the base
+        # repo — the derived repo does not re-upload them; the chosen size
+        # is linked as the model's second shard on download).
         assert Qwen4.get_model_repo_id() == \
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF'
+        assert Qwen4.get_support_repo_id() == \
             'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF'
         assert Qwen4.get_model_file_name() == \
-            'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'
+            'Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'
         assert Qwen4.get_vision_file_name() == \
             'mmproj-Qwen4-35B-A3B-BF16.gguf'
         assert Qwen4.get_second_shard_file_name() == \
-            'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf'
+            'Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf'
+
+    def test_the_other_llama_models_have_no_support_repo(self):
+        # Gemma 4 and Qwen 3.8 ship everything in their one repo: the base
+        # hook returns None, so their download stays a single request.
+        assert LlamaServerCaptioningModel.get_support_repo_id() is None
+        assert Gemma4.get_support_repo_id() is None
+        assert Qwen38.get_support_repo_id() is None
 
     def test_the_ngram_table_follows_the_size_choice(self):
         # The table size is a setting (`llama_settings` `ngram_table`):
@@ -1093,21 +1103,31 @@ class TestModelInstance:
 class TestDownloadModelFiles:
 
     @staticmethod
-    def _fake_download(model, missing_ngram: bool, calls: list | None = None):
-        """A `snapshot_download` stand-in that places the model and vision
-        files under `local_dir` — optionally leaving the n-gram table out
-        (the pattern-matches-nothing case) — recording the `allow_patterns`
-        it was given when `calls` is passed."""
+    def _fake_download(model, missing_ngram: bool,
+                       missing_vision: bool = False,
+                       calls: list | None = None):
+        """A `snapshot_download` stand-in that places, under `local_dir`,
+        exactly the files the call's `allow_patterns` cover (mirroring how
+        the real one skips a pattern that matches nothing in the repo) —
+        optionally leaving the n-gram table out (the pattern-matches-nothing
+        case) or the vision file out. Records the `(repo_id,
+        allow_patterns)` pairs when `calls` is passed."""
 
         def fake_snapshot_download(repo_id, allow_patterns, local_dir):
             if calls is not None:
-                calls.append(list(allow_patterns))
+                calls.append((repo_id, list(allow_patterns)))
             local = Path(local_dir)
             local.mkdir(parents=True, exist_ok=True)
-            (local / Qwen4.get_model_file_name()).write_bytes(b'm')
-            (local / Qwen4.get_vision_file_name()).write_bytes(b'mm')
-            if not missing_ngram:
-                ngram = local / model.get_ngram_file_name()
+            model_file = model.get_model_file_name()
+            if model_file in allow_patterns:
+                (local / model_file).write_bytes(b'm')
+            vision_file = model.get_vision_file_name()
+            if not missing_vision and vision_file in allow_patterns:
+                (local / vision_file).write_bytes(b'mm')
+            ngram_file = model.get_ngram_file_name()
+            if not missing_ngram and ngram_file \
+                    and ngram_file in allow_patterns:
+                ngram = local / ngram_file
                 ngram.parent.mkdir(parents=True, exist_ok=True)
                 ngram.write_bytes(b'ng')
 
@@ -1158,12 +1178,72 @@ class TestDownloadModelFiles:
                             self._fake_download(model, missing_ngram=False,
                                                calls=calls))
         paths = model._download_model_files()
-        assert model.get_ngram_file_name() in calls[0]
+        assert model.get_ngram_file_name() in calls[1][1]
         second_shard = Path(paths['second_shard'])
         ngram_path = (tmp_path / Qwen4.get_model_repo_id()
                       / 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf')
         assert second_shard.resolve() == ngram_path.resolve()
         assert second_shard.read_bytes() == b'ng'
+
+    def test_the_model_and_the_support_files_come_from_their_repos(
+            self, tmp_path, monkeypatch):
+        # Qwen4 ships its model file in the uncensored repo but takes the
+        # vision projector and the n-gram table from the base repo (they
+        # are not re-uploaded with derived models) — both requests write
+        # into the model repo's directory.
+        monkeypatch.setattr(server_module, 'get_default_models_directory',
+                            lambda: tmp_path)
+        model = _make_model()
+        calls = []
+        monkeypatch.setattr('huggingface_hub.snapshot_download',
+                            self._fake_download(model, missing_ngram=False,
+                                                calls=calls))
+        model._download_model_files()
+        assert calls == [
+            (Qwen4.get_model_repo_id(), [Qwen4.get_model_file_name()]),
+            (Qwen4.get_support_repo_id(),
+             [Qwen4.get_vision_file_name(), model.get_ngram_file_name()]),
+        ]
+        local_dir = tmp_path / Qwen4.get_model_repo_id()
+        assert (local_dir / Qwen4.get_model_file_name()).is_file()
+        assert (local_dir / Qwen4.get_vision_file_name()).is_file()
+        assert (local_dir / model.get_ngram_file_name()).is_file()
+
+    def test_a_model_without_a_support_repo_makes_one_download(
+            self, tmp_path, monkeypatch):
+        # Gemma 4: everything lives in its one repo and it has no n-gram
+        # table — the single request carries both files (unchanged for the
+        # models that do not override the support-repo hook).
+        monkeypatch.setattr(server_module, 'get_default_models_directory',
+                            lambda: tmp_path)
+        model = _make_model(model_class=Gemma4, model_id=GEMMA4_ID)
+        calls = []
+        monkeypatch.setattr('huggingface_hub.snapshot_download',
+                            self._fake_download(model, missing_ngram=False,
+                                                calls=calls))
+        paths = model._download_model_files()
+        assert calls == [(Gemma4.get_model_repo_id(),
+                          [Gemma4.get_model_file_name(),
+                           Gemma4.get_vision_file_name()])]
+        assert Path(paths['model']).is_file()
+        assert Path(paths['mmproj']).is_file()
+
+    def test_a_missing_mmproj_is_an_actionable_error(
+            self, tmp_path, monkeypatch):
+        # `snapshot_download` skips an `allow_patterns` entry that matches
+        # nothing, so a wrong vision file name would leave the mmproj
+        # missing and the server would fail obscurely — the guard turns
+        # that into an actionable error (same rationale as the n-gram
+        # guard).
+        monkeypatch.setattr(server_module, 'get_default_models_directory',
+                            lambda: tmp_path)
+        model = _make_model()
+        monkeypatch.setattr('huggingface_hub.snapshot_download',
+                            self._fake_download(model, missing_ngram=False,
+                                                missing_vision=True))
+        with pytest.raises(RuntimeError,
+                           match=r'vision \(mmproj\) file'):
+            model._download_model_files()
 
     def test_the_ssd_warning_is_printed_before_the_download(
             self, tmp_path, monkeypatch, capsys):
