@@ -390,7 +390,14 @@ class TestErrorPaths:
         # never attempted.
         assert [call['path'] for call in manager.caption_calls] == [
             '/x/a.png', '/x/b.png', '/x/c.png']
-        assert 'failed in a row' in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert 'failed in a row' in out
+        # Regression: the aborting image's own error line is printed
+        # before the abort note, so the note's "see the console output
+        # above" covers all three errors (all three "due to error" lines
+        # present — the third one is the aborting image's).
+        assert out.count('due to error') == 3
+        assert out.index('c.png') < out.index('failed in a row')
 
     def test_the_failure_counter_resets_on_success(self, qapp):
         # A single bad image is skipped as before; the counter resets on

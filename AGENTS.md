@@ -1408,7 +1408,7 @@ describes the *older* in-thread design.
 **Worker protocol** (queues of tuples, in `model_worker.py` /
 `model_subprocess_manager.py`):
 - Requests: `('caption', payload)`, `('update-settings', caption_settings, tag_separator)`, `('shutdown',)`.
-- Responses: `('log', text)`, `('loaded',)`, `('load_error', msg)`, `('caption', caption, console_output)`, `('caption_error', msg)`, `('fatal', traceback)`, `('exiting',)`.
+- Responses: `('log', text)`, `('loaded',)`, `('load_error', msg)`, `('settings_updated',)` (ack of an `update-settings` request — the manager's reuse path waits for it, so a settings failure fails the run immediately, via the outer handler's `fatal`, instead of surfacing later as the generic "process died" message on the first caption), `('caption', caption, console_output)`, `('caption_error', msg)`, `('fatal', traceback)`, `('exiting',)`.
 - The worker redirects its `sys.stdout`/`stderr` into the response queue as
   `('log', ...)` messages, so model-load logs and prints land in the
   Auto-Captioner console. The *main* thread's `CaptioningThread` also acts as a

@@ -218,6 +218,11 @@ class CaptioningThread(QThread):
                     self.is_error = True
                     return
                 consecutive_caption_failures += 1
+                # The error line is printed for every failure — including
+                # the aborting one, so the abort note below (whose
+                # "see the console output above" refers to it) does not
+                # lose the most recent, usually most diagnostic, error.
+                print(f'Skipping {image_path.name} due to error: {str(exception)}')
                 if (consecutive_caption_failures
                         >= _MAX_CONSECUTIVE_CAPTION_FAILURES):
                     # Systemic failure: stop the run with an error instead
@@ -228,7 +233,6 @@ class CaptioningThread(QThread):
                           f'row — see the console output above for the errors.')
                     self.is_error = True
                     return
-                print(f'Skipping {image_path.name} due to error: {str(exception)}')
                 continue
             consecutive_caption_failures = 0
             if caption_position != CaptionPosition.DO_NOT_ADD:
