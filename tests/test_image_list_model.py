@@ -1224,6 +1224,30 @@ class TestRefresh:
         # No structural change this time: the history survives.
         assert model.undo_stack
 
+    def test_apply_refresh_result_survives_an_unavailable_database(
+            self, image_list_model, load_images, isolated_env, tmp_path):
+        # A database that cannot be opened (here: corrupted after the load)
+        # must not break the refresh mid-apply: the removals, the rebuilt
+        # path -> row map and the rest of the apply all complete — only the
+        # (derived) cache writes are skipped. A stale `_path_to_row` (the bug
+        # this guards) made captioning results resolve removed images to
+        # surviving rows and write their tags onto the wrong image.
+        model = load_images(_standard_directory)
+        directory = tmp_path / 'images'
+        removed_path = directory / 'b.png'
+        (directory / 'b.png').unlink()
+        isolated_env.write_bytes(b'THIS IS NOT A SQLITE DATABASE FILE ' * 64)
+        result = RefreshResult(directory, [], {removed_path}, {})
+        structure_changed, _ = model.apply_refresh_result(result)
+        assert structure_changed
+        assert [image.path.name for image in model.images] == [
+            'a.png', 'c.png']
+        assert model.rowCount() == len(model.images)
+        assert model._path_to_row == {image.path: row
+                                      for row, image
+                                      in enumerate(model.images)}
+        assert removed_path not in model._path_to_row
+
     def test_apply_refresh_result_file_content_update(self, image_list_model,
                                                       load_images, tmp_path):
         model = load_images(_standard_directory)
