@@ -583,6 +583,19 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         raise NotImplementedError("The model repo id must be overidden in a child class")
 
     @staticmethod
+    def get_support_repo_id() -> str | None:
+        """The repository hosting the vision projector and the n-gram table
+        when they do not live in the model's repository — `None` means the
+        model repo hosts everything (the default, one download).
+
+        A derived model whose author ships only the model file (the base
+        model's mmproj and n-gram table are not re-uploaded with it)
+        overrides this: the download path fetches the model from
+        `get_model_repo_id()` and the support files from here, into the
+        same local directory."""
+        return None
+
+    @staticmethod
     def get_model_file_name() -> str:
         raise NotImplementedError("The model file must be overidden in a child class")
 
@@ -713,11 +726,16 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         from huggingface_hub import snapshot_download
 
         repo_id = self.get_model_repo_id()
+        # A derived model whose author ships only the model file fetches
+        # the vision projector and the n-gram table from the base repo
+        # (`get_support_repo_id`); `None` means the model repo hosts
+        # everything — then the download is one request (the default).
+        support_repo_id = self.get_support_repo_id() or repo_id
         ngram_file_name, second_shard_file_name = self._shard_file_names()
-        file_names = [self.get_model_file_name(),
-                      self.get_vision_file_name()]
+        model_files = [self.get_model_file_name()]
+        support_files = [self.get_vision_file_name()]
         if ngram_file_name:
-            file_names.append(ngram_file_name)
+            support_files.append(ngram_file_name)
         local_dir = get_default_models_directory() / repo_id
         if ngram_file_name:
             # The table is memory-mapped from the SSD at runtime (one row
@@ -728,24 +746,47 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
                   'directory on an SSD with enough free space.')
         print(f'Downloading {repo_id} (a one-time download of several '
               'tens of GB for vision models with an n-gram table)...')
-        snapshot_download(repo_id=repo_id, allow_patterns=file_names,
-                          local_dir=str(local_dir))
+        if support_repo_id == repo_id:
+            snapshot_download(repo_id=repo_id,
+                              allow_patterns=model_files + support_files,
+                              local_dir=str(local_dir))
+        else:
+            # Both repositories write into the same local directory: their
+            # file names do not collide, and `snapshot_download` leaves
+            # files it did not download alone (verified against the
+            # installed huggingface_hub).
+            snapshot_download(repo_id=repo_id, allow_patterns=model_files,
+                              local_dir=str(local_dir))
+            print(f'Downloading {support_repo_id} (the vision projector and '
+                  'the n-gram table are not re-uploaded with derived '
+                  'models)...')
+            snapshot_download(repo_id=support_repo_id,
+                              allow_patterns=support_files,
+                              local_dir=str(local_dir))
         paths = {
             'model': str(Path(local_dir) / self.get_model_file_name()),
             'mmproj': str(Path(local_dir) / self.get_vision_file_name()),
         }
+        # `snapshot_download` skips an `allow_patterns` entry that matches
+        # nothing in the repository, so a wrong file name leaves the file
+        # missing: linking the n-gram table would then create a broken
+        # symlink, and a missing mmproj would surface as an obscure server
+        # load error — these checks turn both into actionable errors.
+        mmproj_path = Path(paths['mmproj'])
+        if not mmproj_path.is_file():
+            raise RuntimeError(
+                f'The vision (mmproj) file was not downloaded: '
+                f'"{support_repo_id}" has no file matching '
+                f'"{self.get_vision_file_name()}" (check the name against '
+                f'the repository). Expected: {mmproj_path}')
         if ngram_file_name:
             ngram_path = Path(local_dir) / ngram_file_name
-            # `snapshot_download` skips an `allow_patterns` entry that
-            # matches nothing in the repository, so a wrong n-gram file
-            # name would leave the table missing — linking it would create
-            # a broken symlink and an obscure server load error instead of
-            # this one.
             if not ngram_path.is_file():
                 raise RuntimeError(
-                    f'The n-gram table was not downloaded: "{repo_id}" has '
-                    f'no file matching "{ngram_file_name}" (check the name '
-                    f'against the repository). Expected: {ngram_path}')
+                    f'The n-gram table was not downloaded: '
+                    f'"{support_repo_id}" has no file matching '
+                    f'"{ngram_file_name}" (check the name against the '
+                    f'repository). Expected: {ngram_path}')
             second_shard = ensure_second_shard(
                 Path(paths['model']), ngram_path, second_shard_file_name)
             paths['second_shard'] = str(second_shard)

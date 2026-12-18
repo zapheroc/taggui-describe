@@ -89,6 +89,29 @@ def test_clear_console_resets_a_stale_replace_last_block_flag(make_captioner_doc
     assert dock.console_text_edit.toPlainText() == 'New run output.'
 
 
+def test_progress_bar_updates_replace_the_last_block_in_place(make_captioner_dock):
+    # A model download's progress bars stream as bar-draw + '\x1b[A'
+    # cursor-up pairs (the worker forces them on with `TQDM_POSITION=-1`
+    # — tqdm auto-disables them on the worker's non-TTY pipe otherwise,
+    # which is what left the "Fetching N files" bar stuck at 0%). Each
+    # update must replace the previous one in place: the console shows
+    # the current progress, not a growing wall of stale bars.
+    dock = make_captioner_dock()
+    dock.update_console_text_edit('Downloading model files...')
+    for text in ['\rDownloading bytes:   0.00B', '\x1b[A',
+                 '\rDownloading bytes:  737kB, 73.7kB/s', '\x1b[A',
+                 '\rDownloading bytes: 14.7MB, 6.81MB/s', '\x1b[A',
+                 '\rFetching 1 files: 100%|##########| 1/1 [00:03<00:00]',
+                 '\x1b[A',
+                 '\rReconstruction complete: 100%|##########| 142MB / 142MB']:
+        dock.update_console_text_edit(text)
+    # Only the first message stands: every bar draw replaced the one
+    # before it (the cursor-up flag arms the next draw, not itself).
+    assert dock.console_text_edit.toPlainText().splitlines() == \
+        ['Downloading model files...',
+         'Reconstruction complete: 100%|##########| 142MB / 142MB']
+
+
 # --- Dragging ----------------------------------------------------------------
 
 def test_drag_down_grows_the_console_and_persists(make_captioner_dock, settings):

@@ -9,9 +9,9 @@ from pathlib import Path
 from PySide6.QtCore import (QByteArray, QFile, QItemSelection,
                             QItemSelectionModel, QItemSelectionRange,
                             QModelIndex, QRect, QSize, QUrl, Qt, Signal, Slot)
-from PySide6.QtGui import (QColor, QContextMenuEvent, QDesktopServices,
-                           QFont, QFontMetrics, QIcon, QPainter, QKeyEvent,
-                           QPalette, QPen, QPixmap)
+from PySide6.QtGui import (QAction, QColor, QContextMenuEvent,
+                           QDesktopServices, QFont, QFontMetrics, QIcon,
+                           QPainter, QKeyEvent, QPalette, QPen, QPixmap)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget,
                                QFileDialog, QHBoxLayout, QLabel, QLineEdit,
@@ -28,6 +28,7 @@ from models.image_export import list_existing_names, unique_name
 from models.proxy_image_list_model import ProxyImageListModel
 from utils.enums import ImageListSortBy, SortOrder
 from utils.image import Image
+from utils.open_in_file_manager import open_in_file_manager
 from utils.settings import DEFAULT_SETTINGS, get_settings
 from utils.settings_widgets import (FocusedScrollSettingsComboBox,
                                     SettingsComboBox)
@@ -652,8 +653,9 @@ class ImageListView(QListView):
         super().__init__(parent)
         self.proxy_image_list_model = proxy_image_list_model
         self.tag_separator = tag_separator
-        # The image the context menu was last opened on (set in
-        # `contextMenuEvent`). `None` until the first context menu.
+        # The image the context menu that is currently open was opened on
+        # (set in `contextMenuEvent`, cleared when that menu closes). `None`
+        # while no menu is open — the hotkey path of the actions that read it.
         #
         # Store the `Image` object, not a `QModelIndex`: the next model
         # reset (e.g. the directory reload after a deletion) leaves a
@@ -672,12 +674,15 @@ class ImageListView(QListView):
         # the defaults).
         self.refresh_resolution_badge_style()
 
-        invert_selection_action = self.addAction('Invert Selection')
-        invert_selection_action.setShortcut('Ctrl+I')
-        invert_selection_action.triggered.connect(self.invert_selection)
-        copy_tags_action = self.addAction('Copy Tags')
-        copy_tags_action.setShortcut('Ctrl+C')
-        copy_tags_action.triggered.connect(
+        # The shortcuts set here are just the defaults; the central
+        # `ShortcutManager` (registered via `get_shortcut_actions`) applies
+        # the configured sequences on startup and after every change.
+        self.invert_selection_action = self.addAction('Invert Selection')
+        self.invert_selection_action.setShortcut('Ctrl+I')
+        self.invert_selection_action.triggered.connect(self.invert_selection)
+        self.copy_tags_action = self.addAction('Copy Tags')
+        self.copy_tags_action.setShortcut('Ctrl+C')
+        self.copy_tags_action.triggered.connect(
             self.copy_selected_image_tags)
         self.paste_tags_action = self.addAction('Paste Tags')
         self.paste_tags_action.setShortcut('Ctrl+V')
@@ -726,13 +731,26 @@ class ImageListView(QListView):
         self.open_image_action = self.addAction('Open Image in Default App')
         self.open_image_action.setShortcut('Ctrl+O')
         self.open_image_action.triggered.connect(self.open_image)
+        self.open_in_folder_action = self.addAction('Open In Folder')
+        self.open_in_folder_action.setShortcut('Ctrl+Shift+O')
+        self.open_in_folder_action.triggered.connect(self.open_in_folder)
+
+        self.select_all_images_action = self.addAction('Select All Images')
+        self.select_all_images_action.setShortcut('Ctrl+A')
+        # Scope Ctrl+A to the Images pane so it doesn't fire window-wide.
+        # Without this (the default WindowShortcut context), pressing Ctrl+A
+        # while a tag list has focus would select all images instead of all
+        # tags. The ShortcutManager re-applies the configured sequence on
+        # startup; the scoped context stays.
+        self.select_all_images_action.setShortcutContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.select_all_images_action.triggered.connect(self.selectAll)
 
         self.context_menu = QMenu(self)
-        self.context_menu.addAction('Select All Images', self.selectAll,
-                                    shortcut='Ctrl+A')
-        self.context_menu.addAction(invert_selection_action)
+        self.context_menu.addAction(self.select_all_images_action)
+        self.context_menu.addAction(self.invert_selection_action)
         self.context_menu.addSeparator()
-        self.context_menu.addAction(copy_tags_action)
+        self.context_menu.addAction(self.copy_tags_action)
         self.context_menu.addAction(self.paste_tags_action)
         self.context_menu.addAction(self.delete_tags_action)
         self.context_menu.addAction(self.delete_description_action)
@@ -745,6 +763,7 @@ class ImageListView(QListView):
         self.context_menu.addAction(self.select_duplicates_action)
         self.context_menu.addAction(self.delete_duplicates_action)
         self.context_menu.addAction(self.open_image_action)
+        self.context_menu.addAction(self.open_in_folder_action)
         self.selectionModel().selectionChanged.connect(
             self.update_context_menu_actions)
         # 'Select Duplicates' also depends on the current image, and moving
@@ -776,6 +795,13 @@ class ImageListView(QListView):
         # that is already current emits no signal at all).
         self.update_context_menu_actions()
         self.context_menu.exec_(event.globalPos())
+        # The stored image belongs to this menu only: every menu action reads
+        # it while `exec_` runs, and clearing it here (whatever closed the menu
+        # — an action, Escape, a click away) keeps the *hotkeys* of actions
+        # that read it from acting on the image of a previous menu. Without
+        # this, 'Open In Folder' on the hotkey opens the image the last context
+        # menu was opened on instead of the current one.
+        self._context_menu_image = None
 
     @Slot()
     def invert_selection(self):
@@ -1163,11 +1189,7 @@ class ImageListView(QListView):
         # pre-selection is needed, and copies hidden by a filter are
         # deleted too (they are looked up among the loaded images, not the
         # visible ones).
-        keeper = self._context_menu_image
-        if keeper is None:
-            current_index = self.currentIndex()
-            if current_index.isValid():
-                keeper = current_index.data(Qt.ItemDataRole.UserRole)
+        keeper = self.context_or_current_image()
         if (keeper is None or not keeper.content_hash
                 or keeper.duplicate_count < 2):
             return
@@ -1203,6 +1225,30 @@ class ImageListView(QListView):
         selected_images = self.get_selected_images()
         image_path = selected_images[0].path
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(image_path)))
+
+    def context_or_current_image(self) -> Image | None:
+        """
+        The image the currently open context menu was opened on
+        (`_context_menu_image`, which `contextMenuEvent` clears when that menu
+        closes), else the current image — the hotkey path, where no menu is
+        open.
+
+        Not the selection: a right press does not change it (Qt only alters the
+        selection on a left press), so right-clicking an unselected row leaves
+        whatever was selected before — and the user means the row they clicked.
+        """
+        image = self._context_menu_image
+        if image is None:
+            current_index = self.currentIndex()
+            if current_index.isValid():
+                image = current_index.data(Qt.ItemDataRole.UserRole)
+        return image
+
+    @Slot()
+    def open_in_folder(self):
+        image = self.context_or_current_image()
+        if image is not None:
+            open_in_file_manager(image.path)
 
     @Slot()
     def update_context_menu_actions(self):
@@ -1246,14 +1292,39 @@ class ImageListView(QListView):
         # Enable "Delete Duplicates..." when the menu was opened on a
         # duplicate image: it keeps that copy and deletes the other loaded
         # copies of the same file content, so the selection is not involved.
-        context_image = self._context_menu_image
-        if context_image is None:
-            context_image = current_image
+        context_image = self.context_or_current_image()
         self.delete_duplicates_action.setEnabled(
             bool(context_image is not None
                  and context_image.content_hash
                  and context_image.duplicate_count > 1
                  and not directory_load_in_progress))
+        # "Open In Folder" acts on the same image (the menu's, else the current
+        # one), so it needs an image but no selection: shown for every loaded
+        # image, hidden only for an empty list.
+        self.open_in_folder_action.setVisible(context_image is not None)
+
+    def get_shortcut_actions(self) -> dict[str, QAction]:
+        """The Images pane's keyboard-bound actions, by shortcut id — the ids
+        the central `ShortcutManager` and the Keyboard Shortcuts dialog use.
+        The manager owns the configured sequences; the defaults set at
+        construction are placeholders that its `apply()` overrides."""
+        return {
+            'select_all_images': self.select_all_images_action,
+            'invert_selection': self.invert_selection_action,
+            'copy_tags': self.copy_tags_action,
+            'paste_tags': self.paste_tags_action,
+            'delete_tags': self.delete_tags_action,
+            'delete_description': self.delete_description_action,
+            'copy_file_name': self.copy_file_names_action,
+            'copy_path': self.copy_paths_action,
+            'move_images': self.move_images_action,
+            'copy_images': self.copy_images_action,
+            'delete_images': self.delete_images_action,
+            'select_duplicates': self.select_duplicates_action,
+            'delete_duplicates': self.delete_duplicates_action,
+            'open_image': self.open_image_action,
+            'open_in_folder': self.open_in_folder_action,
+        }
 
 
 def make_duplicates_icon() -> QIcon:

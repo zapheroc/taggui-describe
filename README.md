@@ -365,16 +365,21 @@ contains the model file and its vision projector file. Models auto-downloaded
 by an older version of the app are not reused — they download again into the
 app's models directory on first use.
 
-TagGUI also supports the **Qwen4-35B-A3B** vision captioning model. The
+TagGUI also supports the **Qwen4-35B-A3B** vision captioning model — the
+uncensored variant ([tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF),
+a weights-only edit of the [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+GSQ-RCO quant). The
 `llama-server` binary is the backend for every llama.cpp model (no released
 llama-cpp-python supports Qwen4). The installer (step 3 above) downloads a
 pinned llama.cpp build into `bin/` and the app finds it automatically; you
 can also point `File` -> `Settings` -> `llama-server binary path` at your
 own build from December 2026 or newer.
-Its model files download automatically on first use, including its large
-**n-gram table** — pick its size in the model's settings (`N-gram table`:
-`BF16`, ~41 GB, the default, the model card's recommendation, or `Q8_0`,
-~22 GB, the smaller download). The table is read from disk while
+Its model files download automatically on first use — the model file from
+the uncensored repository, the vision projector and its large **n-gram
+table** from the base model's repository (the derived repo does not
+re-upload them) — pick the table's size in the model's settings
+(`N-gram table`: `BF16`, ~41 GB, the default, the model card's recommendation,
+or `Q8_0`, ~22 GB, the smaller download). The table is read from disk while
 captioning, so keep the models directory on an SSD.
 
 TagGUI also supports tagger models, which generate a list of tags (rather than
@@ -700,6 +705,22 @@ The `File` menu contains `Load Directory` (`Ctrl`+`L`), `Reload Directory`
 The `Tools` menu contains `Export Images...` (see
 [Export Images](#export-images)) and `Find Duplicates...` (see
 [Find Duplicates](#find-duplicates)).
+
+### Customizing keyboard shortcuts
+
+Every keyboard shortcut in the app can be changed. Open `File` -> `Settings`,
+then the `Keyboard shortcuts` row's `Configure...` button, to open the
+**Keyboard Shortcuts** window — a list of every action with its current
+shortcut and its default:
+
+- Type a new key combination to change an action, or press **+ Add binding**
+  to give one action more than one shortcut (the ✕ beside an entry removes it).
+- **Reset** returns an action to its default; **Clear** leaves it unbound.
+- **Reset All to Defaults** restores the whole list after a confirmation.
+
+Nothing is stored until you press **Save**, which checks that no two actions
+share a key. Your choices take effect immediately (no restart is needed) and
+are remembered between sessions.
 
 ## Tag and description storage
 

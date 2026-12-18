@@ -146,6 +146,20 @@ def test_it_applies_the_update_settings_request(fake_models):
     assert model.context.tag_separator == '; '
 
 
+def test_it_forces_the_hf_progress_bars_on(fake_models, monkeypatch):
+    # The worker's stdout/stderr are pipes (non-TTY), where tqdm
+    # auto-disables the byte-level download bars — leaving the outer
+    # "Fetching N files" bar stuck at 0% until the download finishes.
+    # `TQDM_POSITION=-1` forces the bars on so the console receives
+    # incremental progress updates (it renders them in place via its
+    # '\x1b[A' handling — see test_auto_captioner_console.py).
+    # Pre-set through monkeypatch so the worker's assignment is tracked
+    # and the test process's environment is restored afterwards.
+    monkeypatch.setenv('TQDM_POSITION', '0')
+    _run_worker([('shutdown',)])
+    assert os.environ['TQDM_POSITION'] == '-1'
+
+
 # --- The error paths -------------------------------------------------------------------
 
 

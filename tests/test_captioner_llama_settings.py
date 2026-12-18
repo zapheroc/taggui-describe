@@ -18,7 +18,7 @@ from auto_captioning.settings_group import (LLAMA_GROUPS,
                                             WD_TAGGER_GROUPS)
 
 QWEN_ID = 'HauhauCS/Qwen3.8-27B-Uncensored'
-QWEN4_ID = 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'
+QWEN4_ID = 'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO'
 GEMMA_ID = 'llmfan46/gemma-4-31B-it-uncensored-heretic'
 WD_ID = 'SmilingWolf/wd-vit-large-tagger-v3'
 FLORENCE_ID = 'microsoft/Florence-2-large'
