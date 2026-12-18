@@ -1,3 +1,4 @@
+import traceback
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -7,7 +8,14 @@ from PySide6.QtCore import QThread, Qt, Signal
 from models.image_list_model import ImageListModel
 from utils.enums import CaptionPosition
 from utils.image import Image
-from utils.settings import get_tag_separator
+
+
+# How many per-image caption failures in a row abort the whole run (the
+# worker process is still alive, so each failure alone only skips its
+# image). A systemic failure — e.g. the llama-server died mid-run while
+# the worker survived — fails every remaining image the same way; a few
+# in a row bounds that waste instead of grinding through the selection.
+_MAX_CONSECUTIVE_CAPTION_FAILURES = 3
 
 
 def add_caption_to_description(description: str, caption: str,
@@ -28,10 +36,18 @@ def add_caption_to_description(description: str, caption: str,
 
 
 def add_caption_to_tags(tags: list[str], caption: str,
-                        caption_position: CaptionPosition) -> list[str]:
+                        caption_position: CaptionPosition,
+                        tag_separator: str) -> list[str]:
+    """Fold a generated caption into an image's tags.
+
+    `tag_separator` is the run-start separator (the one the worker used
+    for `remove_tag_separators`), passed in by the caller — never read
+    from the live settings here: a separator changed in Settings mid-run
+    must not split the later captions of the running run with the wrong
+    separator.
+    """
     if not caption:
         return tags
-    tag_separator = get_tag_separator()
     # The caption's tags, cleaned: whitespace-only pieces are dropped and
     # duplicates removed case-insensitively (the first occurrence wins, so
     # its letter case is kept) — the same rule as the Image Tags pane and
@@ -156,6 +172,14 @@ class CaptioningThread(QThread):
         are_multiple_images_selected = selected_image_count > 1
         captioning_start_datetime = datetime.now()
         caption_position = self.caption_settings['caption_position']
+        # Consecutive per-image failures: a systemic failure (e.g. the
+        # llama-server died but the worker survived, so every remaining
+        # image fails the same way after a full read + encode) must abort
+        # the run — grinding through the whole selection and then
+        # reporting success would hide it. A single bad image (a corrupt
+        # file) fails once and is skipped as before; the counter resets
+        # on every success.
+        consecutive_caption_failures = 0
         for i, image_path in enumerate(self.image_paths):
             start_time = perf_counter()
             if self.is_canceled:
@@ -193,10 +217,42 @@ class CaptioningThread(QThread):
                     print(f'Aborting captioning: {str(exception)}')
                     self.is_error = True
                     return
+                consecutive_caption_failures += 1
+                if (consecutive_caption_failures
+                        >= _MAX_CONSECUTIVE_CAPTION_FAILURES):
+                    # Systemic failure: stop the run with an error instead
+                    # of paying a full read + encode for every remaining
+                    # image that will fail the same way.
+                    print(f'Aborting captioning: the last '
+                          f'{consecutive_caption_failures} images failed in a '
+                          f'row — see the console output above for the errors.')
+                    self.is_error = True
+                    return
                 print(f'Skipping {image_path.name} due to error: {str(exception)}')
                 continue
+            consecutive_caption_failures = 0
             if caption_position != CaptionPosition.DO_NOT_ADD:
-                tags = add_caption_to_tags(image.tags, caption, caption_position)
+                # Merge against the image as it is NOW, not through the
+                # reference captured at iteration time: a directory reload
+                # during this image's own generation replaces its Image
+                # object, and the captured one detaches from the model —
+                # merging with it lands stale values on the reloaded
+                # image, silently discarding what the reload brought in.
+                # The re-resolved image also carries any edits made during
+                # the generation (every edit path rebinds attributes on
+                # the same object, so the live read sees them). An image
+                # that left the list is skipped like the iteration-time
+                # case.
+                row = self.image_list_model.path_to_row(image_path)
+                if row is None:
+                    print(f'Skipping {image_path.name}: the image is no '
+                          f'longer in the list.')
+                    continue
+                image = self.image_list_model.data(
+                    self.image_list_model.index(row, 0),
+                    Qt.ItemDataRole.UserRole)
+                tags = add_caption_to_tags(image.tags, caption, caption_position,
+                                           self.tag_separator)
                 description = add_caption_to_description(image.description, caption, caption_position)
                 self.caption_generated.emit(str(image_path), description, tags)
             if are_multiple_images_selected:
@@ -220,10 +276,16 @@ class CaptioningThread(QThread):
     def run(self):
         try:
             self.run_captioning()
-        except Exception as exception:
+        except Exception:
             self.is_error = True
-            # Show the error message in the console text edit.
-            raise exception
+            # Show the traceback in the console (the same channel `print`
+            # uses during the run — stdout/stderr are redirected to this
+            # thread while a run is in flight). Deliberately *not*
+            # re-raised: Qt would print an "Unhandled exception in
+            # thread" traceback for it, and at exit that path races the
+            # window's destruction — the error flag and the console output
+            # already carry the outcome.
+            self.write(traceback.format_exc())
 
     def write(self, text: str):
         self.text_outputted.emit(text)

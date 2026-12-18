@@ -94,6 +94,12 @@ def run_worker(request_q, response_q, caption_settings,
                 caption_settings, tag_separator = request[1], request[2]
                 ctx.tag_separator = tag_separator
                 model.update_caption_settings(caption_settings)
+                # Ack the new settings: the manager's reuse path waits for
+                # this, so a settings failure fails the run now (the outer
+                # handler below turns the exception into a `fatal`) instead
+                # of surfacing later as the generic "process died" message
+                # on the first caption.
+                response_q.put(('settings_updated',))
             elif request[0] == 'caption':
                 data = request[1]
                 try:

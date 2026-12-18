@@ -228,7 +228,11 @@ def test_platform_key_rejects_other_architectures(monkeypatch, system,
                                                   machine):
     monkeypatch.setattr(llama_runtime.sys, 'platform', system)
     monkeypatch.setattr(llama_runtime.platform, 'machine', lambda: machine)
-    with pytest.raises(RuntimeError, match='No managed llama.cpp binaries'):
+    # The message must not claim the binaries do not exist (the pinned
+    # release carries arm64 assets; the installer just does not support
+    # them yet — I-B4).
+    with pytest.raises(RuntimeError,
+                       match='provides no managed llama.cpp binaries'):
         llama_runtime.platform_key()
 
 

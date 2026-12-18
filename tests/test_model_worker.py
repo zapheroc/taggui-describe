@@ -141,6 +141,9 @@ def test_it_applies_the_update_settings_request(fake_models):
     responses, _ = _run_worker([('update-settings', new_settings, '; '),
                                 ('shutdown',)])
     assert ('loaded',) in responses
+    # The ack the manager's reuse path waits for (a settings failure
+    # fails the run now, not later as "process died" — B-C4).
+    assert ('settings_updated',) in responses
     model = fake_models.instances[0]
     assert model.caption_settings is new_settings
     assert model.context.tag_separator == '; '

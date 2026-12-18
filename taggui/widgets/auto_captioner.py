@@ -56,6 +56,12 @@ PROMPT_MIN_LINES = 2
 CONSOLE_DEFAULT_LINES = 4
 CONSOLE_MIN_LINES = 2
 
+# The bounded wait for the captioning thread on quit (milliseconds). The
+# thread ends promptly once the worker is terminated (it polls the dead
+# worker's response queue every 0.5 s and then finishes); the bound only
+# covers a thread stuck inside a model call, so quitting stays responsive.
+QUIT_THREAD_WAIT_MS = 5000
+
 
 def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
     """
@@ -1160,8 +1166,12 @@ class AutoCaptioner(QDockWidget):
         self.is_captioning = False
         self.captioning_thread = None
         self.model_manager = ModelSubprocessManager()
-        # Ensure there are no orphaned processes on shutdown
-        QApplication.instance().aboutToQuit.connect(self.model_manager.shutdown)
+        # Ensure there are no orphaned processes on shutdown: stop a
+        # running captioning run and unload the model — the worker-process
+        # teardown runs on the unload thread pool (never blocking the GUI
+        # thread for its joins); `_wait_for_model_unload` (connected below)
+        # gives the task a bounded chance to finish.
+        QApplication.instance().aboutToQuit.connect(self._shutdown_on_quit)
         # Whether the last block of text in the console text edit should be
         # replaced with the next block of text that is outputted.
         self.replace_last_console_text_edit_block = False
@@ -1275,10 +1285,39 @@ class AutoCaptioner(QDockWidget):
             self.generate_captions()
 
     @Slot()
+    def _shutdown_on_quit(self):
+        """Stop a running captioning run and unload the model on quit.
+
+        The run is cancelled first (terminate, no wait on the GUI thread):
+        its thread notices the dead worker within its poll interval and
+        ends — it must end before the window is destroyed, because
+        destroying a `QThread` while its `run()` is still active aborts
+        the process (the bounded wait below). The (potentially slow)
+        worker-process teardown runs on the unload thread pool, never on
+        the GUI thread; `_wait_for_model_unload` (connected after this)
+        gives the task a bounded chance to finish before the pool is
+        destroyed.
+        """
+        if self.is_captioning and self.captioning_thread is not None:
+            self.captioning_thread.is_canceled = True
+            self.model_manager.cancel()
+            self.captioning_thread.wait(QUIT_THREAD_WAIT_MS)
+        if self.model_manager.is_alive():
+            self._model_unload_thread_pool.start(
+                ModelUnloadTask(self.model_manager, self._model_unload_worker,
+                                self._running_model_unload_tasks))
+
+    @Slot()
     def _wait_for_model_unload(self):
         """Give an in-flight model unload a bounded chance to finish before
-        the application's thread pool is destroyed."""
-        self._model_unload_thread_pool.clear()
+        the application's thread pool is destroyed.
+
+        No `clear()` here: `_shutdown_on_quit` (connected before this) may
+        have just queued the quit-time unload task, and clearing would drop
+        it unstarted — the worker process would then rely on the
+        daemon-exit fallback instead of the polite teardown. `waitForDone`
+        covers everything submitted, started or pending.
+        """
         self._model_unload_thread_pool.waitForDone(15000)
 
     def _update_eject_button_state(self):
@@ -1460,6 +1499,20 @@ class AutoCaptioner(QDockWidget):
 
 
     def closeEvent(self, event):
-        self.model_manager.shutdown()
+        if self.is_captioning and self.captioning_thread is not None:
+            # Closing the dock mid-run stops the run — as a cancel, not an
+            # error: closing the panel is not a captioning failure (the old
+            # blocking teardown killed the worker and the run aborted with
+            # a Critical alert the user never asked for). The terminate
+            # does not wait for the worker; the unload task below finishes
+            # the teardown off the GUI thread.
+            self.captioning_thread.is_canceled = True
+            self.model_manager.cancel()
+        if self.model_manager.is_alive():
+            # The (potentially slow) worker-process teardown runs on the
+            # unload thread pool, never on the GUI thread.
+            self._model_unload_thread_pool.start(
+                ModelUnloadTask(self.model_manager, self._model_unload_worker,
+                                self._running_model_unload_tasks))
         self._update_eject_button_state()
         super().closeEvent(event)

@@ -8,7 +8,8 @@ from pathlib import Path
 
 from PySide6.QtCore import (QByteArray, QFile, QItemSelection,
                             QItemSelectionModel, QItemSelectionRange,
-                            QModelIndex, QRect, QSize, QUrl, Qt, Signal, Slot)
+                            QModelIndex, QRect, QSize, QTimer, QUrl, Qt,
+                            Signal, Slot)
 from PySide6.QtGui import (QAction, QColor, QContextMenuEvent,
                            QDesktopServices, QFont, QFontMetrics, QIcon,
                            QPainter, QKeyEvent, QPalette, QPen, QPixmap)
@@ -664,6 +665,23 @@ class ImageListView(QListView):
         # object reference survives the reset.
         self._context_menu_image = None
         self.setModel(proxy_image_list_model)
+        # The shift-click anchor is a proxy row index; a re-map of the rows
+        # (filter change, sort, refresh, load) leaves it pointing at whatever
+        # row it used to be — a different image — unless it is re-synced.
+        # Re-sync it whenever the rows change structurally (see
+        # `_resync_shift_anchor`).
+        for signal in (proxy_image_list_model.rowsRemoved,
+                       proxy_image_list_model.rowsInserted,
+                       proxy_image_list_model.layoutChanged,
+                       proxy_image_list_model.modelReset):
+            signal.connect(self._schedule_shift_anchor_resync)
+        # Removing rows can take the current image's row away (e.g. a tag
+        # edit that makes the image stop matching the filter): Qt then moves
+        # the current index to a neighbour and clears the selection, leaving
+        # the new current image unselected. Fix that up after rows are
+        # removed (see `_fix_current_selection_after_removal`).
+        proxy_image_list_model.rowsRemoved.connect(
+            self._schedule_current_selection_fixup)
         self.setWordWrap(True)
         self.item_delegate = ImageListItemDelegate(self)
         self.setItemDelegate(self.item_delegate)
@@ -911,6 +929,85 @@ class ImageListView(QListView):
         finally:
             self._programmatic_current_change = False
 
+    def _schedule_shift_anchor_resync(self, *args):
+        """Re-sync the shift-click anchor after the rows were re-mapped under
+        it (filter change, sort, refresh, load). Deferred to the next event
+        loop turn so it runs after the synchronous restore for that change
+        (`set_current_image_index`, `_restore_image_selection`) has settled
+        the new current image."""
+        QTimer.singleShot(0, self, self._resync_shift_anchor)
+
+    def _resync_shift_anchor(self):
+        """Point the view's private shift-click anchor at the current image.
+
+        Qt extends a shift-click from the anchor (`currentSelectionStartIndex`,
+        no Python API) and re-syncs it only when `currentChanged` fires with a
+        command lacking the Current flag. A re-map that leaves the current row
+        where it is fires no currentChanged at all (the selection model treats
+        an unchanged index as a no-op), so the anchor keeps pointing at the
+        pre-re-map row — a different image — and the next shift-click ranges
+        from it instead of from the current image. Running the view's
+        currentChanged slot with the current image re-syncs the anchor: the
+        `_programmatic_current_change` flag makes `selectionCommand` return
+        ClearAndSelect (no Current flag), which is what the slot checks. With
+        no current image there is nothing to anchor to, so the re-sync is
+        skipped (e.g. while a directory load is in flight)."""
+        current = self.selectionModel().currentIndex()
+        if not current.isValid():
+            return
+        self._programmatic_current_change = True
+        try:
+            self.currentChanged(current, current)
+        finally:
+            self._programmatic_current_change = False
+
+    def _schedule_current_selection_fixup(self, *args):
+        """Fix up the current image after rows were removed. Deferred to the
+        next event loop turn so the change's own synchronous restore (e.g.
+        the filter being cleared and re-selected by `set_image_list_filter`)
+        runs first and wins."""
+        QTimer.singleShot(0, self, self._fix_current_selection_after_removal)
+
+    def _fix_current_selection_after_removal(self):
+        """Re-select the current image when a row removal left it unselected.
+
+        When the removed row was the current image's (e.g. removing a tag
+        that is part of the active filter makes the image stop matching it),
+        Qt moves the current index to a neighbour and clears the selection —
+        the new current image is not highlighted, and the focus stays in
+        whatever pane the edit happened in. Select the current image again
+        and return the focus to the list so keyboard navigation continues
+        there. A non-empty selection is left alone: the "current image not
+        part of the selection" states (Ctrl+click deselecting it, a sort
+        restore) are deliberate."""
+        selection_model = self.selectionModel()
+        current = selection_model.currentIndex()
+        if not current.isValid() or selection_model.selectedIndexes():
+            return
+        selection_model.select(current,
+                               QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        if self._focus_should_return_to_list():
+            self.setFocus()
+
+    def _focus_should_return_to_list(self) -> bool:
+        """Whether returning the focus to the image list is appropriate:
+        not when the user is working in the Images pane itself (e.g. typing
+        in the filter box — a filter change re-selects anyway, so this is a
+        safety net), or somewhere else entirely (a modal dialog, an open
+        menu) — stealing focus from those would break them."""
+        focus_widget = QApplication.focusWidget()
+        if focus_widget is None or focus_widget.window() is not self.window():
+            return False
+        dock = self.parentWidget()
+        while dock is not None and not isinstance(dock, QDockWidget):
+            dock = dock.parentWidget()
+        widget = focus_widget
+        while widget is not None:
+            if widget is dock:
+                return False
+            widget = widget.parentWidget()
+        return True
+
     def refresh_resolution_badge_style(self):
         """Apply the saved resolution-badge settings to the item delegate and
         repaint. Called when the Settings dialog changes them (no restart
@@ -1124,12 +1221,42 @@ class ImageListView(QListView):
         if not copy_directory_path:
             return
         copy_directory_path = Path(copy_directory_path)
+        # Never overwrite: a colliding name gets a numeric suffix, and an
+        # image is never copied under a name whose caption file already
+        # exists in the destination — its own caption write would land on
+        # top of that file, and an image without a caption would silently
+        # adopt the foreign one on the next load. The same rules as the
+        # move (`move_images_to_folder`) and export paths; plain overwrite
+        # was the untouched analog of both.
+        existing_names = list_existing_names(copy_directory_path)
+        existing_caption_stems = {os.path.splitext(name)[0]
+                                  for name in existing_names
+                                  if name.endswith('.txt')}
+        used_names: set[str] = set()
+        used_caption_stems: set[str] = set()
         for image in selected_images:
+            name = unique_name(image.path.name,
+                               existing_names | used_names,
+                               existing_caption_stems | used_caption_stems)
+            used_names.add(name.casefold())
+            destination_path = copy_directory_path / name
             try:
-                shutil.copy(image.path, copy_directory_path)
+                shutil.copy(image.path, destination_path)
                 caption_file_path = image.path.with_suffix('.txt')
                 if caption_file_path.exists():
-                    shutil.copy(caption_file_path, copy_directory_path)
+                    destination_caption_path = \
+                        destination_path.with_suffix('.txt')
+                    if (destination_caption_path.exists()
+                            or destination_caption_path.is_symlink()):
+                        raise FileExistsError(
+                            f'{destination_caption_path.name} already exists')
+                    shutil.copy(caption_file_path, destination_caption_path)
+                    # A later image of this batch must not be planned under
+                    # this stem (its own caption write would land on top of
+                    # this file): claim it now that the file is written (a
+                    # failed write claims nothing).
+                    used_caption_stems.add(
+                        destination_caption_path.stem.casefold())
             except OSError:
                 QMessageBox.critical(self, 'Error',
                                      f'Failed to copy {image.path} to '
