@@ -693,6 +693,27 @@ class TestBatchOperations:
         model.move_tags_to_front([])
         assert not model.undo_stack
 
+    def test_move_tags_to_front_repeated_entries_move_each_tag_once(
+            self, image_list_model, load_images, qtbot, db):
+        # The Batch Reorder dialog passes the raw comma-split list, so the
+        # same tag can appear twice ("cat, cat"): each entry moves the tag's
+        # copies once per occurrence, so a repeated entry would multiply them
+        # (corrupting the image's tags). Each tag is moved once; different
+        # entries keep their order.
+        def populate(directory):
+            _seed(directory, 'a.png', ['x', 'cat', 'y', 'cat'])
+            _seed(directory, 'b.png', ['dog'])
+
+        model = load_images(populate)
+        model.move_tags_to_front(['cat', 'zzz', 'cat', 'x'])
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['cat', 'cat', 'x', 'y']
+        # An image without any of the tags is untouched.
+        assert model.images[1].tags == ['dog']
+        # One operation, one undo entry (not one per input entry).
+        assert len(model.undo_stack) == 1
+        _assert_saved(model, db)
+
     def test_remove_duplicate_tags(self, image_list_model, load_images,
                                    qtbot):
         def populate(directory):
