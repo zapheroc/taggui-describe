@@ -9,18 +9,27 @@
 - the selection is resolved by path: an image deleted from the list during
   the run is skipped (never aborting the run), and shifted rows are
   followed to the image's new position
+- changes during an image's own generation: an edit merges in (the merge
+  reads the live attributes at caption arrival), a directory reload merges
+  with the reloaded object (the captured reference detaches), and a removal
+  skips the write with a console note
 - `progress_bar_update_requested` only for multi-image runs
 - the error paths: a per-image error skips the image (the worker is still
-  alive), a dead worker stops the whole run, and a dead worker *with*
-  `is_canceled` set is a clean stop (a cancel is never an error)
-- `run()` wraps unexpected exceptions in `is_error`
+  alive), repeated per-image failures abort the run (a systemic failure —
+  e.g. a dead llama-server behind a living worker — must not grind through
+  the selection and report success), a dead worker stops the whole run,
+  and a dead worker *with* `is_canceled` set is a clean stop (a cancel is
+  never an error)
+- `run()` wraps unexpected exceptions in `is_error` and prints the
+  traceback to the console (never re-raises)
+- the run splits captions with the separator it started with, not the
+  live setting (a mid-run settings change must not corrupt later captions)
 
 The thread body is driven directly (`run_captioning()`), so no second
 thread and no event loop are needed.
 """
 from pathlib import Path
 
-import pytest
 from PySide6.QtCore import QAbstractListModel, QObject, Qt
 
 from auto_captioning.captioning_thread import (
@@ -346,13 +355,85 @@ class TestErrorPaths:
         assert thread.is_error is False
         assert manager.caption_calls == []
 
-    def test_an_unexpected_exception_sets_the_error_and_reraises(self, qapp):
+    def test_an_unexpected_exception_sets_the_error_without_reraising(self,
+                                                                      qapp):
+        # Re-raising made Qt print an "Unhandled exception in thread"
+        # traceback (which races the window's destruction at exit); the
+        # traceback goes to the console and the error flag carries the
+        # outcome instead.
         manager = _FakeManager()
         manager.ensure_raises = ValueError('kaboom')
         thread = _thread(_images(), manager)
-        with pytest.raises(ValueError, match='kaboom'):
-            thread.run()
+        output = []
+        thread.text_outputted.connect(output.append)
+        thread.run()
         assert thread.is_error is True
+        assert any('kaboom' in line for line in output)
+
+    def test_repeated_per_image_failures_abort_the_run(self, qapp, capsys):
+        # A systemic failure (e.g. the llama-server died mid-run but the
+        # worker survived, so every remaining image fails the same way
+        # after a full read + encode) must stop the run with an error —
+        # grinding through the selection and reporting success hides it.
+        manager = _FakeManager()
+        manager.caption_errors = {
+            '/x/a.png': 'Cannot reach the llama-server',
+            '/x/b.png': 'Cannot reach the llama-server',
+            '/x/c.png': 'Cannot reach the llama-server',
+        }
+        images = _images() + [_image('c.png', ['c'], 'd3'),
+                              _image('d.png', ['d'], 'd4')]
+        thread = _thread(images, manager)
+        thread.run_captioning()
+        assert thread.is_error is True
+        # Stopped at the third consecutive failure: the fourth image was
+        # never attempted.
+        assert [call['path'] for call in manager.caption_calls] == [
+            '/x/a.png', '/x/b.png', '/x/c.png']
+        out = capsys.readouterr().out
+        assert 'failed in a row' in out
+        # Regression: the aborting image's own error line is printed
+        # before the abort note, so the note's "see the console output
+        # above" covers all three errors (all three "due to error" lines
+        # present — the third one is the aborting image's).
+        assert out.count('due to error') == 3
+        assert out.index('c.png') < out.index('failed in a row')
+
+    def test_the_failure_counter_resets_on_success(self, qapp):
+        # A single bad image is skipped as before; the counter resets on
+        # the next success, so an intermittent pattern never aborts (the
+        # two leading failures alone are below the threshold, and without
+        # the reset the trailing failure would have hit it).
+        manager = _FakeManager()
+        manager.caption_errors = {'/x/a.png': 'the caption blew up',
+                                  '/x/b.png': 'the caption blew up',
+                                  '/x/d.png': 'the caption blew up'}
+        images = _images() + [_image('c.png', ['c'], 'd3'),
+                              _image('d.png', ['d'], 'd4')]
+        thread = _thread(images, manager)
+        thread.run_captioning()
+        assert thread.is_error is False
+        assert [call['path'] for call in manager.caption_calls] == [
+            '/x/a.png', '/x/b.png', '/x/c.png', '/x/d.png']
+
+
+def test_the_run_uses_its_start_separator_not_the_live_one(qapp, settings):
+    # The separator is captured when the run starts (the one the worker
+    # used for `remove_tag_separators`); reading the live settings per
+    # image split the later captions with the wrong separator when the
+    # setting changed mid-run.
+    settings.setValue('tag_separator', ';')
+    manager = _FakeManager()
+    manager.captions = {'/x/a.png': ('x, y', None)}
+    thread = _thread(_images(), manager)
+    generated = []
+    thread.caption_generated.connect(
+        lambda path, description, tags:
+        generated.append((path, description, tags)))
+    thread.run_captioning()
+    # 'x, y' split on the run-start ', ' — not on the live ';' (which
+    # would have produced a single 'x, y' tag).
+    assert generated[0][2] == ['x', 'y', 'a']
 
 
 # --- the caption's tags must not duplicate the image's tags --------------------------
@@ -371,19 +452,20 @@ class TestCaptionTagDedup:
     def test_existing_tags_are_not_added_again(self, qapp):
         # The caption repeats one of the image's tags, in any letter case.
         assert add_caption_to_tags(
-            ['cat'], 'cat, dog', CaptionPosition.AFTER_LAST_TAG) == \
-            ['cat', 'dog']
+            ['cat'], 'cat, dog', CaptionPosition.AFTER_LAST_TAG,
+            ', ') == ['cat', 'dog']
         assert add_caption_to_tags(
-            ['cat'], 'Cat, dog', CaptionPosition.BEFORE_FIRST_TAG) == \
-            ['dog', 'cat']
+            ['cat'], 'Cat, dog', CaptionPosition.BEFORE_FIRST_TAG,
+            ', ') == ['dog', 'cat']
 
     def test_the_caption_dedupes_its_own_tags(self, qapp):
         assert add_caption_to_tags(
-            [], 'cat, cat, dog', CaptionPosition.OVERWRITE_ALL_TAGS) == \
-            ['cat', 'dog']
+            [], 'cat, cat, dog', CaptionPosition.OVERWRITE_ALL_TAGS,
+            ', ') == ['cat', 'dog']
         # First occurrence wins (its letter case is kept).
         assert add_caption_to_tags(
-            [], 'Cat, cat', CaptionPosition.OVERWRITE_ALL_TAGS) == ['Cat']
+            [], 'Cat, cat', CaptionPosition.OVERWRITE_ALL_TAGS,
+            ', ') == ['Cat']
 
     def test_overwrite_first_tag_dedupes_against_the_remaining_tags(
             self, qapp):
@@ -392,21 +474,23 @@ class TestCaptionTagDedup:
         # twice.
         assert add_caption_to_tags(
             ['cat', 'dog'], 'cat, mouse',
-            CaptionPosition.OVERWRITE_FIRST_TAG) == ['cat', 'mouse', 'dog']
+            CaptionPosition.OVERWRITE_FIRST_TAG, ', ') == \
+            ['cat', 'mouse', 'dog']
         assert add_caption_to_tags(
             ['cat', 'dog'], 'dog, mouse',
-            CaptionPosition.OVERWRITE_FIRST_TAG) == ['mouse', 'dog']
+            CaptionPosition.OVERWRITE_FIRST_TAG, ', ') == ['mouse', 'dog']
 
     def test_whitespace_only_tags_are_dropped(self, qapp):
         assert add_caption_to_tags(
-            ['x'], 'a, ,  , b', CaptionPosition.AFTER_LAST_TAG) == \
-            ['x', 'a', 'b']
+            ['x'], 'a, ,  , b', CaptionPosition.AFTER_LAST_TAG,
+            ', ') == ['x', 'a', 'b']
 
     def test_an_empty_caption_changes_nothing(self, qapp):
         assert add_caption_to_tags(
-            ['cat'], '', CaptionPosition.AFTER_LAST_TAG) == ['cat']
+            ['cat'], '', CaptionPosition.AFTER_LAST_TAG,
+            ', ') == ['cat']
         assert add_caption_to_tags(
-            [], '   ', CaptionPosition.AFTER_LAST_TAG) == []
+            [], '   ', CaptionPosition.AFTER_LAST_TAG, ', ') == []
 
 
 # --- a run whose model list shifts (deletes during the run) ---------------------------
@@ -419,7 +503,10 @@ class TestRowShiftsDuringTheRun:
     read and write the right images, which it does by resolving each
     image by its path instead of the captured index (an out-of-range
     index reads `None` from `ImageListModel.data` and used to abort the
-    whole run; a shifted one used to caption the wrong image)."""
+    whole run; a shifted one used to caption the wrong image). The merge
+    re-resolves at caption arrival too — an image whose object was
+    replaced during its own generation (a directory reload) is merged
+    with the reloaded state, not the detached captured one."""
 
     def _thread_with(self, images, manager):
         parent = QObject()
@@ -471,3 +558,77 @@ class TestRowShiftsDuringTheRun:
         assert generated == [
             ('/x/a.png', ['a caption', 'a']),
             ('/x/c.png', ['a caption', 'c'])]
+
+    def test_an_edit_during_the_images_own_generation_merges_in(self, qapp):
+        # Every edit path rebinds attributes on the SAME Image object
+        # (`update_image_tags`, undo/redo, the duplicate sync), and the
+        # merge reads the image's tags at caption arrival — so an edit
+        # made while the image is generating is included. Pinned because
+        # a future change that merged from the iteration-time payload
+        # snapshot (the prompt context) would silently drop such edits.
+        manager = _FakeManager()
+        images = _images()
+
+        def on_caption(payload):
+            if payload['path'] == '/x/a.png':
+                images[0].tags = ['a', 'user-edit']
+
+        manager.on_caption = on_caption
+        manager.captions['/x/a.png'] = ('x, y', None)
+        thread = self._thread_with(images, manager)
+        generated = []
+        thread.caption_generated.connect(
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
+        thread.run_captioning()
+        assert generated[0] == ('/x/a.png', '',
+                               ['x', 'y', 'a', 'user-edit'])
+
+    def test_a_reload_during_the_images_own_generation_merges_with_the_new_object(
+            self, qapp):
+        # A directory reload during the image's own generation replaces
+        # its Image object (the thread's captured reference detaches).
+        # The merge must use the re-resolved object — the reloaded state —
+        # instead of the stale captured one, whose values would silently
+        # discard what the reload brought in.
+        manager = _FakeManager()
+        images = _images()
+
+        def on_caption(payload):
+            if payload['path'] == '/x/a.png':
+                images[0] = _image('a.png', ['a', 'user-edit'], 'd1-reloaded')
+
+        manager.on_caption = on_caption
+        manager.captions['/x/a.png'] = ('x, y', None)
+        thread = self._thread_with(images, manager)
+        generated = []
+        thread.caption_generated.connect(
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
+        thread.run_captioning()
+        assert generated[0] == ('/x/a.png', '',
+                               ['x', 'y', 'a', 'user-edit'])
+
+    def test_an_image_removed_during_its_own_generation_is_not_written(
+            self, qapp, capsys):
+        # The image left the list while its caption was generating: the
+        # thread skips it (a console note) instead of emitting a merge
+        # that `on_caption_generated` would have to discard, and the run
+        # continues with the remaining images.
+        manager = _FakeManager()
+        images = _images()
+
+        def on_caption(payload):
+            if payload['path'] == '/x/a.png':
+                del images[0]
+
+        manager.on_caption = on_caption
+        thread = self._thread_with(images, manager)
+        generated = []
+        thread.caption_generated.connect(
+            lambda path, description, tags:
+            generated.append((path, description, tags)))
+        thread.run_captioning()
+        assert thread.is_error is False
+        assert generated == [('/x/b.png', '', ['a caption', 'b'])]
+        assert 'a.png' in capsys.readouterr().out

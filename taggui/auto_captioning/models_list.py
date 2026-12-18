@@ -57,7 +57,7 @@ MODELS = [
     'microsoft/kosmos-2-patch14-224',
     'llmfan46/gemma-4-31B-it-uncensored-heretic',
     'HauhauCS/Qwen3.8-27B-Uncensored',
-    'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'
+    'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO'
 ]
 
 

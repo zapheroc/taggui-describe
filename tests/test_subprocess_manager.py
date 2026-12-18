@@ -32,13 +32,16 @@ BASE_SETTINGS = {
 class _FakeProcess:
     """Speaks the worker protocol in a thread instead of a process.
 
-    Class attributes `fail_load` / `die_immediately` (managed by the
-    `manager` fixture) select the failure modes; `received` records every
-    request the "worker" got, so the tests can assert on the protocol.
+    Class attributes `fail_load` / `die_immediately` /
+    `fail_update_settings` / `die_on_update` (managed by the `manager`
+    fixture) select the failure modes; `received` records every request
+    the "worker" got, so the tests can assert on the protocol.
     """
 
     fail_load = None
     die_immediately = False
+    fail_update_settings = None
+    die_on_update = False
 
     def __init__(self, target, args, daemon=False):
         self.target = target
@@ -77,6 +80,21 @@ class _FakeProcess:
                     response_q.put(('caption',
                                     f'caption of {payload["path"]}',
                                     f'console of {payload["path"]}'))
+            elif kind == 'update-settings':
+                # Like the real worker (`model_worker.py`): ack the new
+                # settings — the manager's reuse path waits for this. The
+                # failure modes mirror the real worker's: a settings
+                # exception becomes a `fatal` (then the worker exits), and
+                # `die_on_update` dies silently without a final message.
+                if self.die_on_update:
+                    self._stop.set()
+                    break
+                if self.fail_update_settings is not None:
+                    response_q.put(('fatal', self.fail_update_settings))
+                    response_q.put(('exiting',))
+                    self._stop.set()
+                    break
+                response_q.put(('settings_updated',))
             elif kind == 'shutdown':
                 response_q.put(('exiting',))
                 self._stop.set()
@@ -116,6 +134,8 @@ class _FakeSpawnContext:
 def manager():
     _FakeProcess.fail_load = None
     _FakeProcess.die_immediately = False
+    _FakeProcess.fail_update_settings = None
+    _FakeProcess.die_on_update = False
     context = _FakeSpawnContext()
     manager = ModelSubprocessManager()
     manager._mp = context
@@ -126,6 +146,8 @@ def manager():
     manager.shutdown()
     _FakeProcess.fail_load = None
     _FakeProcess.die_immediately = False
+    _FakeProcess.fail_update_settings = None
+    _FakeProcess.die_on_update = False
 
 
 def _wait_for(process, count: int, timeout: float = 5.0) -> bool:
@@ -235,6 +257,44 @@ class TestEnsureModel:
         assert processes[0].received[0][1] == settings
         assert processes[0].received[0][2] == ', '
 
+    def test_the_reuse_path_waits_for_the_settings_ack(self, manager):
+        # The ack is consumed by the reuse path — it must not leak into
+        # the next `caption()` call (which would ignore it and keep
+        # waiting for the real caption).
+        _ensure(manager)
+        ok, _, errors, _ = _ensure(manager, prompt='a new prompt')
+        assert ok is True
+        assert errors == []
+        caption, _ = manager.caption({'path': '/x/a.png', 'tags': [],
+                                      'description': ''},
+                                     log=lambda text: None)
+        assert caption == 'caption of /x/a.png'
+
+    def test_a_settings_failure_on_the_reuse_path_fails_the_run_now(
+            self, manager):
+        # Regression (B-C4): without the ack wait, the worker's `fatal`
+        # for the failed update was consumed by the first `caption()` call
+        # while the process was still alive (a misleading "Skipping ..."
+        # line), and the run only aborted on the next image with the
+        # generic "process died" message. The failure is now reported
+        # immediately, like the load path's.
+        _ensure(manager)
+        _FakeProcess.fail_update_settings = 'the settings blew up'
+        ok, _, errors, _ = _ensure(manager, prompt='a new prompt')
+        assert ok is False
+        assert errors == ['the settings blew up']
+        assert manager.process is None
+        assert manager.current_signature is None
+
+    def test_a_worker_dying_during_the_settings_update_is_reported(
+            self, manager):
+        _ensure(manager)
+        _FakeProcess.die_on_update = True
+        ok, _, errors, _ = _ensure(manager, prompt='a new prompt')
+        assert ok is False
+        assert errors == ['The captioning process died unexpectedly.']
+        assert manager.process is None
+
     def test_changed_signature_spawns_a_fresh_worker(self, manager):
         _ensure(manager)
         first = manager._context.processes[0]
@@ -320,15 +380,40 @@ class TestCaption:
 
 class TestCancelAndShutdown:
 
-    def test_cancel_terminates_the_worker_and_clears_the_state(
-            self, manager):
+    def test_cancel_terminates_the_worker_and_blocks_reuse(self, manager):
+        # Regression (B-W3): cancel used to run the whole teardown
+        # (terminate + join + shutdown) on the caller's thread — the GUI
+        # thread froze for up to ~10 s on every Cancel press. It now
+        # terminates without waiting: the worker's own SIGTERM path runs
+        # the model cleanup, and the signature is cleared so the dying
+        # worker can never be reused.
         _ensure(manager)
         process = manager.process
         manager.cancel()
         assert manager.cancel_event.is_set()
         assert process._stop.is_set()
-        assert manager.process is None
+        # The teardown is deferred: the process reference stays (the old
+        # cancel ran the whole blocking teardown on the caller's thread and
+        # cleared it), but the signature is cleared so the dying worker can
+        # never be reused.
+        assert manager.process is process
         assert manager.current_signature is None
+
+    def test_ensure_model_after_a_cancel_spawns_a_fresh_worker(self,
+                                                                manager):
+        # The cleared signature is what makes this safe: even if the
+        # terminated worker is still briefly alive, the next run must not
+        # reuse it — `ensure_model`'s `shutdown()` finishes the teardown
+        # (off the GUI thread: it runs on the captioning thread).
+        _ensure(manager)
+        first = manager.process
+        manager.cancel()
+        first.join(timeout=5)
+        ok, _, errors, _ = _ensure(manager)
+        assert ok is True
+        assert errors == []
+        assert manager.process is not first
+        assert len(manager._context.processes) == 2
 
     def test_shutdown_requests_a_polite_exit(self, manager):
         _ensure(manager)

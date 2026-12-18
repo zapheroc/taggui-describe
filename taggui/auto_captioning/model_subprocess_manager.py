@@ -80,7 +80,28 @@ class ModelSubprocessManager:
             self.cancel_event.clear()
             self.request_q.put(('update-settings', caption_settings,
                                tag_separator))
-            return True  # reuse the already-loaded model
+            # Wait for the worker's ack of the new settings. Without it a
+            # settings failure would surface later as the generic "process
+            # died" message: the worker's `fatal` for the failed update is
+            # consumed by the first `caption()` call while the process is
+            # still (briefly) alive, printing a misleading "Skipping ..."
+            # line first, and the run only aborts on the next image.
+            while True:
+                message = self._get_response()
+                if message is None:
+                    on_load_error('The captioning process died unexpectedly.')
+                    self.shutdown()
+                    return False
+                kind, *rest = message
+                if kind == 'log':
+                    log(rest[0])
+                elif kind == 'settings_updated':
+                    return True  # reuse the already-loaded model
+                elif kind in ('load_error', 'fatal'):
+                    on_load_error(rest[0] if rest
+                                  else 'The captioning process failed.')
+                    self.shutdown()
+                    return False
 
         # Waits for an in-flight teardown to finish, then kills the old
         # process (freeing all its VRAM) if there is one.
@@ -129,23 +150,26 @@ class ModelSubprocessManager:
                 raise RuntimeError(rest[0] if rest else 'Worker exited')
 
     def cancel(self):
-        """Cancel the current captioning run as soon as possible.
+        """Cancel the current captioning run as soon as possible, without
+        blocking the caller for the worker's teardown.
 
         A worker that is generating a caption is blocked inside the model
         and will not read the request queue, so the polite `('shutdown',)`
         request cannot reach it. The worker is therefore terminated right
-        away; `shutdown()` finishes the teardown (force-killing the process
-        if the terminate did not take) and clears the references so that the
-        next run starts a fresh worker.
+        away; its own SIGTERM path runs the model cleanup (the llama-server
+        child dies with it). The teardown is deliberately *not* waited for
+        here — the caller is the GUI thread, which must not freeze for a
+        join of up to ~10 s. `current_signature` is cleared so the next
+        `ensure_model` spawns a fresh worker instead of reusing the dying
+        one; that call's `shutdown()` (it runs on the captioning thread)
+        finishes the teardown, and the quit/close paths run it on the
+        unload thread pool.
         """
         if self.cancel_event is not None:
             self.cancel_event.set()
-        if self.process is None:
-            return
-        if self.process.is_alive():
+        if self.process is not None and self.process.is_alive():
             self.process.terminate()
-            self.process.join(timeout=5)
-        self.shutdown()
+        self.current_signature = None
 
     def shutdown(self):
         # The lock is held for the whole teardown (see `_state_lock`).

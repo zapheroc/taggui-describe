@@ -1,4 +1,5 @@
 # auto_captioning/model_worker.py
+import os
 import signal
 import sys
 import traceback
@@ -35,6 +36,20 @@ def _handle_sigterm(signum, frame):
 
 def run_worker(request_q, response_q, caption_settings,
                models_directory_path, tag_separator, cancel_event):
+    # Force the Hugging Face download progress bars on. The worker's
+    # stdout/stderr are pipes (non-TTY), and tqdm auto-disables its
+    # byte-level bars on a non-TTY stream — only the outer "Fetching N
+    # files" bar draws, and for a single file it sits at 0% until the
+    # download finishes. `TQDM_POSITION=-1` is huggingface_hub's escape
+    # hatch that forces the bars on (read per bar, so setting it here is
+    # enough even though the backends import HF lazily); the incremental
+    # redraws stream as '\x1b[A' cursor-up sequences, which the
+    # Auto-Captioner console renders as an in-place-updating block.
+    # `HF_HUB_DISABLE_PROGRESS_BARS=1` still disables them (HF's own
+    # priority rule). This covers every backend that downloads from the
+    # Hub in the worker — the llama.cpp models' `snapshot_download` and
+    # the transformers models' `from_pretrained`.
+    os.environ['TQDM_POSITION'] = '-1'
     # Redirect output FIRST so model-load logs are captured too.
     sys.stdout = _QueueWriter(response_q)
     sys.stderr = _QueueWriter(response_q)
@@ -79,6 +94,12 @@ def run_worker(request_q, response_q, caption_settings,
                 caption_settings, tag_separator = request[1], request[2]
                 ctx.tag_separator = tag_separator
                 model.update_caption_settings(caption_settings)
+                # Ack the new settings: the manager's reuse path waits for
+                # this, so a settings failure fails the run now (the outer
+                # handler below turns the exception into a `fatal`) instead
+                # of surfacing later as the generic "process died" message
+                # on the first caption.
+                response_q.put(('settings_updated',))
             elif request[0] == 'caption':
                 data = request[1]
                 try:

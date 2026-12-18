@@ -14,6 +14,10 @@ images at once:
   adopt; a caption shared by two loaded images is *copied* until the last
   image using it is moved, so the images that stay keep their tags; images
   already in the destination are skipped.
+- `ImageListView.copy_selected_images`: the same never-overwrite rules for
+  the copy action (numeric suffixes, no image under an existing caption
+  stem) — it used to overwrite silently and could strand a caption-less
+  image next to a foreign caption.
 
 `widgets.image_list` is light (QtSvg + pyparsing + the filter help dialog):
 no ML libraries are imported.
@@ -540,3 +544,139 @@ class TestMoveSelectedImagesAction:
         assert (destination / 'a.png').read_bytes() == existing_bytes
         assert (destination / 'a_1.png').is_file()
         assert reloaded == [1]
+
+
+# --- The image list's "Copy Images to Folder..." action (W-A B2) --------------
+
+class TestCopySelectedImagesAction:
+    """`ImageListView.copy_selected_images` (the Images pane context-menu
+    action).
+
+    Regression (W-A B2): the action copied each image with a plain
+    `shutil.copy` into the destination, which silently overwrote an
+    existing same-named destination file, and copied the caption only when
+    the image had one — an image without a caption could land next to a
+    same-named foreign caption and silently adopt it on the next load, and
+    an image with a caption could overwrite the foreign one. It now
+    applies the move/export paths' never-overwrite rules: a colliding name
+    gets a numeric suffix, and no image is planned under a name whose
+    caption file already exists in the destination.
+    """
+
+    def _make_view(self, source, qtbot):
+        from models.proxy_image_list_model import ProxyImageListModel
+        from widgets.image_list import ImageListView
+        proxy = ProxyImageListModel(source, None, ', ')
+        view = ImageListView(None, proxy, ', ', 100)
+        qtbot.addWidget(view)
+        return view, proxy
+
+    def _select(self, view, proxy, rows):
+        selection = view.selectionModel()
+        for row in rows:
+            selection.select(proxy.index(row, 0),
+                             QItemSelectionModel.SelectionFlag.Select)
+
+    def _fake_file_dialog(self, monkeypatch, destination: Path):
+        import widgets.image_list as image_list_module
+        # The module's `from ... import QFileDialog` binding (patching
+        # `QtWidgets.QFileDialog` alone would be invisible to it).
+        monkeypatch.setattr(
+            image_list_module, 'QFileDialog',
+            types.SimpleNamespace(getExistingDirectory=(
+                lambda *args, **kwargs: str(destination))))
+
+    def test_copy_writes_the_image_and_its_caption(self, image_list_model,
+                                                  load_images, qtbot, tmp_path,
+                                                  monkeypatch):
+        directory = tmp_path / 'images'
+        source = _image(directory, 'a.png', ['tag'])
+        load_images(lambda d: [source], directory)
+        view, proxy = self._make_view(image_list_model, qtbot)
+        self._select(view, proxy, [0])
+        destination = tmp_path / 'copied'
+        destination.mkdir()
+        self._fake_file_dialog(monkeypatch, destination)
+
+        view.copy_selected_images()
+
+        assert (destination / 'a.png').is_file()
+        assert (destination / 'a.txt').is_file()
+        # The source stays put (copy, not move).
+        assert source.is_file()
+
+    def test_copy_never_overwrites_a_colliding_name(self, image_list_model,
+                                                   load_images, qtbot,
+                                                   tmp_path, monkeypatch):
+        directory = tmp_path / 'images'
+        source = _image(directory, 'a.png', ['tag'])
+        load_images(lambda d: [source], directory)
+        view, proxy = self._make_view(image_list_model, qtbot)
+        self._select(view, proxy, [0])
+        destination = tmp_path / 'copied'
+        destination.mkdir()
+        # A different image (with its own caption) already at the
+        # destination under the same name: the old plain `shutil.copy`
+        # silently replaced both files.
+        existing = make_image(destination / 'a.png')
+        existing_bytes = existing.read_bytes()
+        (destination / 'a.txt').write_text('foreign\n\n', encoding='utf-8')
+        self._fake_file_dialog(monkeypatch, destination)
+
+        view.copy_selected_images()
+
+        assert (destination / 'a.png').read_bytes() == existing_bytes
+        assert (destination / 'a.txt').read_text(encoding='utf-8') == \
+            'foreign\n\n'
+        assert (destination / 'a_1.png').is_file()
+        assert (destination / 'a_1.txt').is_file()
+
+    def test_copy_without_a_caption_is_not_planned_next_to_a_foreign_one(
+            self, image_list_model, load_images, qtbot, tmp_path, monkeypatch):
+        directory = tmp_path / 'images'
+        # An image with NO caption file.
+        source = make_image(directory / 'a.png')
+        load_images(lambda d: [source], directory)
+        view, proxy = self._make_view(image_list_model, qtbot)
+        self._select(view, proxy, [0])
+        destination = tmp_path / 'copied'
+        destination.mkdir()
+        # Only an orphan caption at the destination: the old code copied
+        # the image under the same name, stranding it next to a foreign
+        # caption it would silently adopt on the next load.
+        foreign = destination / 'a.txt'
+        foreign.write_text('foreign\n\n', encoding='utf-8')
+        self._fake_file_dialog(monkeypatch, destination)
+
+        view.copy_selected_images()
+
+        assert foreign.read_text(encoding='utf-8') == 'foreign\n\n'
+        assert (destination / 'a_1.png').is_file()
+        assert not (destination / 'a_1.txt').exists()
+
+    def test_batch_names_do_not_collide_within_the_batch(self, image_list_model,
+                                                         load_images, qtbot,
+                                                         tmp_path, monkeypatch):
+        directory = tmp_path / 'images'
+        first = _image(directory, 'a.png', ['tag'])
+        # `a.jpg` and `a.png` share the caption file `a.txt` (the
+        # `with_suffix` convention) — the only way two batch images plan
+        # under the same stem. Rows sort by path: `a.jpg` is row 0.
+        second = make_image(directory / 'a.jpg')
+        load_images(lambda d: [first, second], directory)
+        view, proxy = self._make_view(image_list_model, qtbot)
+        self._select(view, proxy, [0, 1])
+        destination = tmp_path / 'copied'
+        destination.mkdir()
+        self._fake_file_dialog(monkeypatch, destination)
+
+        view.copy_selected_images()
+
+        # The first image (`a.jpg`) copies the shared caption and claims
+        # the 'a' stem; the second (`a.png`) must not be planned under it
+        # (its caption write would land on top of the first's file), so it
+        # gets its own stem and its own copy of the caption.
+        assert (destination / 'a.jpg').is_file()
+        assert (destination / 'a.txt').is_file()
+        assert (destination / 'a_1.png').is_file()
+        assert (destination / 'a_1.txt').is_file()

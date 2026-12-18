@@ -119,15 +119,27 @@ class TagInputBox(QLineEdit):
         if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             super().keyPressEvent(event)
             return
-        # If Ctrl+Enter is pressed and the completer is visible, add the first
-        # tag in the completer popup.
+        # If Ctrl+Enter is pressed and the completer is visible, add the
+        # first tag in the completer popup.
+        first_tag = None
         if (event.modifiers() == Qt.KeyboardModifier.ControlModifier
                 and self.completer is not None
                 and self.completer.popup().isVisible()):
-            first_tag = self.completer.popup().model().data(
-                self.completer.model().index(0, 0), Qt.ItemDataRole.EditRole)
+            # Read row 0 from the popup's *own* model — its rows are the
+            # suggestions the popup shows, while the completer's source
+            # model row 0 does not address the popup's model (and returned
+            # `None` when the suggestion model was emptied while the popup
+            # was briefly visible — a tag-update race during captioning —
+            # crashing on `None.strip()`).
+            popup_model = self.completer.popup().model()
+            first_index = popup_model.index(0, 0)
+            if first_index.isValid():
+                first_tag = popup_model.data(
+                    first_index, Qt.ItemDataRole.EditRole)
+        # Otherwise (or when the popup shows nothing), add the tag in the
+        # input box.
+        if first_tag:
             self.add_tag(first_tag)
-        # Otherwise, add the tag in the input box.
         else:
             self.add_tag(self.text())
         self.clear()

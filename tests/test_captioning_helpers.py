@@ -29,44 +29,45 @@ def _image(tags=None, description='') -> Image:
 def test_add_caption_empty_caption_returns_the_same_list():
     tags = ['cat']
     for position in CP:
-        assert add_caption_to_tags(tags, '', position) is tags
+        assert add_caption_to_tags(tags, '', position, ', ') is tags
 
 
 def test_add_caption_before_first_tag():
     tags = ['a', 'b']
-    result = add_caption_to_tags(tags, 'x, y', CP.BEFORE_FIRST_TAG)
+    result = add_caption_to_tags(tags, 'x, y', CP.BEFORE_FIRST_TAG, ', ')
     assert result == ['x', 'y', 'a', 'b']
     assert tags == ['a', 'b']  # the original list is not mutated
 
 
 def test_add_caption_after_last_tag():
-    assert add_caption_to_tags(['a', 'b'], 'x', CP.AFTER_LAST_TAG) == \
-        ['a', 'b', 'x']
+    assert add_caption_to_tags(['a', 'b'], 'x', CP.AFTER_LAST_TAG,
+                               ', ') == ['a', 'b', 'x']
 
 
 def test_add_caption_overwrite_first_tag():
     # The first tag is replaced by all the caption tags.
     assert add_caption_to_tags(['a', 'b'], 'x, y',
-                               CP.OVERWRITE_FIRST_TAG) == ['x', 'y', 'b']
-    assert add_caption_to_tags([], 'x', CP.OVERWRITE_FIRST_TAG) == ['x']
+                               CP.OVERWRITE_FIRST_TAG, ', ') == ['x', 'y', 'b']
+    assert add_caption_to_tags([], 'x', CP.OVERWRITE_FIRST_TAG,
+                               ', ') == ['x']
 
 
 def test_add_caption_overwrite_all_tags():
     assert add_caption_to_tags(['a', 'b'], 'x, y',
-                               CP.OVERWRITE_ALL_TAGS) == ['x', 'y']
+                               CP.OVERWRITE_ALL_TAGS, ', ') == ['x', 'y']
 
 
 def test_add_caption_description_positions_leave_tags_untouched():
     tags = ['a']
     for position in (CP.BEFORE_DESCRIPTION, CP.AFTER_DESCRIPTION,
                      CP.OVERWRITE_DESCRIPTION, CP.DO_NOT_ADD):
-        assert add_caption_to_tags(tags, 'x', position) == ['a']
+        assert add_caption_to_tags(tags, 'x', position, ', ') == ['a']
 
 
-def test_add_caption_splits_on_the_configured_tag_separator(settings):
-    settings.setValue('tag_separator', ',')
-    settings.setValue('insert_space_after_tag_separator', False)
-    assert add_caption_to_tags([], 'x,y', CP.AFTER_LAST_TAG) == ['x', 'y']
+def test_add_caption_splits_on_the_given_tag_separator():
+    # The separator is a parameter (the run-start one), never read from
+    # the live settings here — see `add_caption_to_tags`' docstring.
+    assert add_caption_to_tags([], 'x,y', CP.AFTER_LAST_TAG, ',') == ['x', 'y']
 
 
 # --- add_caption_to_description ------------------------------------------------
@@ -183,11 +184,24 @@ def test_escaped_braces_are_not_substituted():
 
 def test_empty_prompt_falls_back_to_the_default_prompt():
     model = _make_model('', default_prompt='Describe: {tags}')
-    # The default prompt is used as-is (template substitution only runs
-    # on the user-supplied prompt).
-    assert model.get_image_prompt(_image(tags=['cat'])) == 'Describe: {tags}'
-    # And it is remembered on the model.
+    # The default prompt is substituted like the user-supplied one (a
+    # future default containing template variables must not be sent
+    # literally).
+    assert model.get_image_prompt(_image(tags=['cat'])) == 'Describe: cat'
+    # The *raw* default is what is remembered on the model — the
+    # substitution happens per image, never baked into the stored prompt.
     assert model.prompt == 'Describe: {tags}'
+
+
+def test_default_prompt_is_substituted_per_image():
+    # Two images through one model: each gets its own substitution (the
+    # stored default must not carry the first image's values).
+    model = _make_model('', default_prompt='{name}: {tags}')
+    assert model.get_image_prompt(
+        _image(tags=['cat'])) == 'cat_001: cat'
+    assert model.get_image_prompt(
+        Image(path=Path('/other/dir/dog_002.png'), dimensions=None,
+              tags=['dog'], description='')) == 'dog_002: dog'
 
 
 def test_format_prompt_is_applied_last():

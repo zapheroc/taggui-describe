@@ -131,7 +131,7 @@ class TestGetLlamaSettings:
         # state: the Qwen 4 template's `high`, the shared `xhigh` for the
         # others (and for an unknown id).
         assert get_llama_settings(
-            {'model_id': 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'}
+            {'model_id': 'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO'}
         )['reasoning_effort'] == 'high'
         assert get_llama_settings(
             {'model_id': 'HauhauCS/Qwen3.8-27B-Uncensored'}
@@ -141,7 +141,7 @@ class TestGetLlamaSettings:
 
     def test_a_set_effort_is_never_refilled(self):
         assert get_llama_settings({
-            'model_id': 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO',
+            'model_id': 'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO',
             'llama_settings': {'reasoning_effort': 'xhigh'},
         })['reasoning_effort'] == 'xhigh'
 
@@ -154,7 +154,7 @@ class TestGetLlamaDefaults:
             {'n_ctx': 4096, 'gpu_layers_max': 60}
         assert get_llama_defaults('HauhauCS/Qwen3.8-27B-Uncensored') == \
             {'n_ctx': 8192, 'gpu_layers_max': 64}
-        assert get_llama_defaults('ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == \
+        assert get_llama_defaults('tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == \
             {'n_ctx': 8192, 'gpu_layers_max': 40}
 
     def test_an_unknown_id_gets_the_safe_fallback(self):
@@ -188,7 +188,7 @@ class TestGetReasoningEfforts:
 
     def test_qwen4_gets_its_own_values(self):
         assert get_reasoning_efforts(
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == QWEN4_REASONING_EFFORTS
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == QWEN4_REASONING_EFFORTS
 
     def test_every_other_id_gets_the_shared_values(self):
         assert get_reasoning_efforts(
@@ -199,10 +199,10 @@ class TestGetReasoningEfforts:
 
     def test_the_result_is_not_the_shared_constant(self):
         efforts = get_reasoning_efforts(
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO')
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO')
         efforts.append('spoiler')
         assert get_reasoning_efforts(
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == QWEN4_REASONING_EFFORTS
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == QWEN4_REASONING_EFFORTS
 
 
 class TestReasoningEffortResolution:
@@ -210,7 +210,7 @@ class TestReasoningEffortResolution:
     def test_qwen4_defaults_to_the_card_default(self):
         # The Qwen 4 model card's default effort.
         assert get_reasoning_effort_default(
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'high'
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == 'high'
         assert QWEN4_DEFAULT_REASONING_EFFORT == 'high'
 
     def test_every_other_id_defaults_to_the_shared_default(self):
@@ -224,24 +224,24 @@ class TestReasoningEffortResolution:
     def test_a_valid_setting_is_kept(self):
         assert resolve_reasoning_effort(
             {'reasoning_effort': 'low'},
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'low'
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == 'low'
         # 'off' is a valid Qwen4 value (the thinking-off one).
         assert resolve_reasoning_effort(
             {'reasoning_effort': 'off'},
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'off'
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == 'off'
 
     def test_an_invalid_setting_falls_back_to_the_model_default(self):
         # 'medium' is a Qwen 3.8 value; the Qwen 4 template raises on it.
         assert resolve_reasoning_effort(
             {'reasoning_effort': 'medium'},
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'high'
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == 'high'
         assert resolve_reasoning_effort(
             {'reasoning_effort': 'high'},
             'HauhauCS/Qwen3.8-27B-Uncensored') == 'xhigh'
 
     def test_a_missing_setting_uses_the_model_default(self):
         assert resolve_reasoning_effort(
-            {}, 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'high'
+            {}, 'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == 'high'
         assert resolve_reasoning_effort(
             {}, 'HauhauCS/Qwen3.8-27B-Uncensored') == \
             DEFAULT_LLAMA_SETTINGS['reasoning_effort']
