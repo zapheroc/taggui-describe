@@ -169,6 +169,12 @@ class TestGetModelClassDispatch:
             'HauhauCS/Qwen3.8-27B-Uncensored')
             is fake_backends['Qwen38'])
         assert (models_list.get_model_class(
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO')
+            is fake_backends['Qwen4'])
+        # The pre-swap display id still dispatches to the Qwen4 class — a
+        # stale persisted selection keeps working (it now loads the
+        # uncensored model).
+        assert (models_list.get_model_class(
             'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO')
             is fake_backends['Qwen4'])
 
@@ -179,7 +185,7 @@ class TestGetModelClassDispatch:
             'HauhauCS/Qwen3.8-27B-Uncensored')
             is fake_backends['Qwen38'])
         assert (models_list.get_model_class(
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO')
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO')
             is fake_backends['Qwen4'])
 
     def test_unknown_ids_fall_back_to_the_generic_backend(
@@ -194,7 +200,7 @@ class TestGetModelClassDispatch:
         assert (models_list.get_model_class('PixAI-Labs/PIXAI-tagger')
                 is fake_backends['PixAiTagger'])
         assert (models_list.get_model_class(
-            'ISTA-DASLAB/QWEN4-35B-A3B-GSQ-RCO')
+            'TANARCHY/QWEN4-35B-A3B-UNCENSORED-GSQ-RCO')
             is fake_backends['Qwen4'])
 
 
@@ -220,7 +226,7 @@ class TestGetSettingGroups:
         assert (models_list.get_setting_groups(
             'HauhauCS/Qwen3.8-27B-Uncensored') == QWEN38_GROUPS)
         assert (models_list.get_setting_groups(
-            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == QWEN4_GROUPS)
+            'tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO') == QWEN4_GROUPS)
         assert (models_list.get_setting_groups('owner/unknown')
                 == TRANSFORMERS_GROUPS)
 
