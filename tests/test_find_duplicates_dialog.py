@@ -2482,6 +2482,86 @@ class TestNearKeptPicks:
         assert dialog._kept_picks == {b.content_hash: 0}
 
 
+class TestCardClickZones:
+    """`_DuplicateCard`'s click zones: the card body toggles the kept
+    state, the thumbnail (the registered preview zone) opens the preview
+    instead. The zone check must compare in the CARD's coordinates — Qt
+    maps an ignored child press to the parent's coordinates, and the
+    thumbnail sits at (6,6) inside the card's 6 px margins — so it uses
+    the zone's `geometry()` (its rect in the card), not its `rect()`
+    (local, starting at (0,0) wherever the zone sits)."""
+
+    def _card_and_thumbnail(self, group_cards, path):
+        return next(
+            (card, thumbnail)
+            for (card, member), thumbnail
+            in zip(group_cards.cards, group_cards.card_thumbnail_labels)
+            if _member_image(member).path == path)
+
+    def test_thumbnail_clicks_open_the_preview_and_never_toggle(
+            self, make_dialog, load_images, monkeypatch):
+        # Every click on the thumbnail opens the preview and leaves the
+        # kept state alone — including the right/bottom 6 px strips the
+        # local-rect comparison used to miss (the keep-toggle fired in
+        # addition to the preview there; in Duplicates mode that silently
+        # re-picks the keeper).
+        dialog, model, _group, group_cards = _near_pair_dialog(
+            make_dialog, load_images)
+        calls = _fake_preview_dialog(monkeypatch)
+        a = model.images[0]  # the non-representative: keep starts unchecked
+        _card, thumbnail = self._card_and_thumbnail(group_cards, a.path)
+        keep = _keep_widget(group_cards, a.path)
+        # The pin the coordinate reasoning rests on: the thumbnail sits
+        # at (6,6) in the card's coordinates (the 6 px layout margins).
+        QApplication.processEvents()
+        assert thumbnail.geometry().topLeft() == QPoint(6, 6)
+        size = thumbnail.width()
+
+        positions = (
+            QPoint(size // 2, size // 2),   # the interior
+            QPoint(size - 1, size - 1),     # the bottom-right corner
+            QPoint(size - 1, 5),            # the right strip
+            QPoint(5, size - 1),            # the bottom strip
+        )
+        for click_index, label_pos in enumerate(positions):
+            QTest.mouseClick(thumbnail, Qt.MouseButton.LeftButton,
+                             pos=label_pos)
+            QApplication.processEvents()
+            # Each click opened the preview (the label's own signal) ...
+            assert len(calls) == click_index + 1
+            # ... and never toggled the kept state.
+            assert not keep.isChecked()
+
+    def test_card_margin_clicks_toggle_the_kept_state(
+            self, make_dialog, load_images, monkeypatch):
+        # The card's margin strips are card body: a click there toggles
+        # the kept state and opens no preview. The local-rect comparison
+        # used to swallow the top/left strips (it covers (0,0) to
+        # (size,size), which includes the margins inside the thumbnail's
+        # footprint) — the dead zone.
+        dialog, model, _group, group_cards = _near_pair_dialog(
+            make_dialog, load_images)
+        calls = _fake_preview_dialog(monkeypatch)
+        a = model.images[0]
+        card, thumbnail = self._card_and_thumbnail(group_cards, a.path)
+        keep = _keep_widget(group_cards, a.path)
+        assert not keep.isChecked()
+        size = thumbnail.width()
+
+        positions = (
+            QPoint(2, 2),             # the top-left corner
+            QPoint(size // 2, 2),     # the top margin, right of the zone
+            QPoint(2, size // 2),     # the left margin
+        )
+        for click_index, card_pos in enumerate(positions):
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton, pos=card_pos)
+            QApplication.processEvents()
+            # No preview from a card-body click ...
+            assert len(calls) == 0
+            # ... and the kept state toggles with every click.
+            assert keep.isChecked() == (click_index % 2 == 0)
+
+
 # --- Regrouping over a model that changed behind the dialog -------------------
 #
 # A per-group destructive action removes the acted-on group's box in place

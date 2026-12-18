@@ -247,9 +247,13 @@ class _DuplicateCard(QFrame):
         self._preview_zone = widget
 
     def mousePressEvent(self, event):
+        # The zone check compares in the CARD's coordinates (Qt maps an
+        # ignored child press to the parent's), so the zone's rect must be
+        # its `geometry()` (its position in the card) — its `rect()` is
+        # local and starts at (0,0) wherever the zone sits.
         if (event.button() == Qt.MouseButton.LeftButton
                 and (self._preview_zone is None
-                     or not self._preview_zone.rect().contains(
+                     or not self._preview_zone.geometry().contains(
                          event.position().toPoint()))):
             shift = bool(
                 event.modifiers()
