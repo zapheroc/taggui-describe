@@ -1,4 +1,5 @@
 # auto_captioning/model_worker.py
+import os
 import signal
 import sys
 import traceback
@@ -35,6 +36,20 @@ def _handle_sigterm(signum, frame):
 
 def run_worker(request_q, response_q, caption_settings,
                models_directory_path, tag_separator, cancel_event):
+    # Force the Hugging Face download progress bars on. The worker's
+    # stdout/stderr are pipes (non-TTY), and tqdm auto-disables its
+    # byte-level bars on a non-TTY stream — only the outer "Fetching N
+    # files" bar draws, and for a single file it sits at 0% until the
+    # download finishes. `TQDM_POSITION=-1` is huggingface_hub's escape
+    # hatch that forces the bars on (read per bar, so setting it here is
+    # enough even though the backends import HF lazily); the incremental
+    # redraws stream as '\x1b[A' cursor-up sequences, which the
+    # Auto-Captioner console renders as an in-place-updating block.
+    # `HF_HUB_DISABLE_PROGRESS_BARS=1` still disables them (HF's own
+    # priority rule). This covers every backend that downloads from the
+    # Hub in the worker — the llama.cpp models' `snapshot_download` and
+    # the transformers models' `from_pretrained`.
+    os.environ['TQDM_POSITION'] = '-1'
     # Redirect output FIRST so model-load logs are captured too.
     sys.stdout = _QueueWriter(response_q)
     sys.stderr = _QueueWriter(response_q)

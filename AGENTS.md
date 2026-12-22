@@ -1398,7 +1398,14 @@ describes the *older* in-thread design.
   `sys.stdout` to it while a run is in flight (restored on `finished`).
 - `AutoCaptioner.update_console_text_edit` treats a bare `\x1b[A` (ANSI cursor
   up) as "replace the last console block" — this is how progress-style output
-  is de-duplicated.
+  is de-duplicated. `run_worker` sets `TQDM_POSITION=-1` first, so the
+  Hugging Face download progress bars draw on the worker's pipe — tqdm
+  auto-disables them on a non-TTY stream otherwise, which left the outer
+  "Fetching N files" bar stuck at 0% until the download finished (the byte
+  bars never drew). The forced-on bars stream their incremental redraws as
+  `\x1b[A` sequences, which the console renders in place.
+  `HF_HUB_DISABLE_PROGRESS_BARS=1` still disables them (HF's own priority
+  rule).
 - The console is user-resizable like the prompt box: both use the shared
   `TextResizeGrip` grip strip class (dragged up/down, height persisted in
   `prompt_box_height` / `console_box_height`; defaults of 4 lines, minimum
@@ -1534,7 +1541,17 @@ AutoCaptioningModel (ABC; auto_captioning_model.py)
   spawns a fresh worker whose load re-links it, instead of the reuse path
   leaving the running old table); local mode expects the already-renamed file
   (LM Studio's documented flow — a placed real file at the target is never
-  touched). Gemma 4 and Qwen 3.8 have no n-gram table (the base hooks return
+  touched). The Qwen4 entry is the **uncensored variant** —
+  `tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF`, tanarchy's weights-only
+  abliterated edit of the ISTA-DASLab GSQ-RCO IQ3_XXS quant (the base model's
+  chat template and effort behavior carry over; verify against the GGUF on
+  the first real run). Its files span two repos: the model file downloads
+  from the derived repo, the mmproj and the n-gram tables from the base ISTA
+  repo via `get_support_repo_id()` (the derived repo does not re-upload them
+  — the model card's documented flow); both land in the model repo's
+  directory (two `snapshot_download` calls — the file names do not collide,
+  and the installed huggingface_hub leaves files it did not download alone;
+  verified). Gemma 4 and Qwen 3.8 have no n-gram table (the base hooks return
   `None`). The image-token budget (`--image-min-tokens`/`--image-max-tokens`)
   is a class constant for now (an advanced setting is a follow-up task). No
   model sets a min floor: the upstream 1024 minimum is a grounding-task
@@ -1599,7 +1616,9 @@ the `llama-server` binary is a separate process). Launch went from 3.36 s to
 `get_model_class`, and mirror it in `get_setting_groups` — do not import
 model classes at module scope in `models_list.py` or `auto_captioner.py`.
 For a llama.cpp GGUF model, subclass `LlamaServerCaptioningModel` (see
-`models/qwen_4.py`): the model hooks (repo id, model / vision file names),
+`models/qwen_4.py`): the model hooks (repo id, model / vision file names,
+and `get_support_repo_id()` when the mmproj / n-gram table come from a
+different repo than the model file — see `qwen_4.py`),
 `thinking_end_token` if its template has a thinking block,
 `supports_reasoning_effort` if it takes an effort variable, a
 `llama_settings.get_llama_defaults` entry (kept in sync with the dispatch),
@@ -2022,8 +2041,10 @@ outrun the model.
   layout there. macOS has neither protection — a worker killed there can
   orphan the server holding the model's memory. The Qwen4 model download is
   tens of GB (shard 1 + mmproj + the chosen n-gram table — ~41 GB at
-  the default BF16, ~22 GB at Q8_0 — into the app's models directory);
-  the table is **linked** as the model's second shard, never copied. Live
+  the default BF16, ~22 GB at Q8_0 — into the app's models directory; the
+  shard 1 comes from the uncensored repo, the mmproj and the table from the
+  base repo — see the llama.cpp models section above); the table is
+  **linked** as the model's second shard, never copied. Live
   verification of the models is still pending (the harness
   llama-server holds the GPU — see
   `dev_local/qwen4_captioning_model_plan.md` §6), including the Qwen4
