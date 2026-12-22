@@ -305,3 +305,127 @@ def export_images(images: list[Image], tag_separator: str, destination: Path,
         except OSError as exception:
             result.failed.append((image, str(exception)))
     return result
+
+
+# --- Write Text Files (the caption export for image-model training) --------------
+
+
+class CaptionContent(str, Enum):
+    """
+    Which parts of an image's caption the text-file export writes. The
+    values are the combo box's display texts (like `ExportMode`'s and
+    `Scope`'s), so a stored setting is the enum value directly.
+    """
+    TAGS_AND_DESCRIPTION = 'Tags and description'
+    TAGS_ONLY = 'Tags only'
+    DESCRIPTION_ONLY = 'Description only'
+
+
+@dataclass
+class TextFileExportResult:
+    # The text files that were written.
+    written: list[Path] = field(default_factory=list)
+    # The (image, error message) pairs for the images that failed to write.
+    failed: list[tuple[Image, str]] = field(default_factory=list)
+
+
+def build_caption_text(tags: list[str], description: str,
+                       content: CaptionContent | str,
+                       tag_separator: str) -> str:
+    """
+    The text one image's caption file gets for the given content choice.
+
+    `TAGS_AND_DESCRIPTION` is the standard caption format — the tags joined
+    by the tag separator, a blank line, the description (the same bytes
+    `write_caption_file` writes). The other choices write a single part.
+    """
+    content = CaptionContent(content)
+    if content == CaptionContent.TAGS_AND_DESCRIPTION:
+        return tag_separator.join(tags) + '\n\n' + description
+    if content == CaptionContent.TAGS_ONLY:
+        return tag_separator.join(tags)
+    return description
+
+
+def plan_text_file_writes(images: list[Image], content: CaptionContent | str,
+                          tag_separator: str
+                          ) -> tuple[list[tuple[Image, Path, str]], list[str]]:
+    """
+    Plan the text file each image gets written to — `<stem>.txt` next to
+    the image itself (the training layout: the caption file beside the
+    image file) — with its text for the given content choice.
+
+    Images whose selected content is empty are skipped (no file is written
+    for them, and whatever exists at their target is not touched): both —
+    no tags and no description (the same condition `export_images` skips
+    on); tags only — no tags; description only — no description.
+
+    Returns a list of (image, target path, text) triples in input order,
+    and the paths of the text files that already exist at the planned
+    targets — the overwrites the caller confirms before writing (each path
+    listed once, even when two images of the same file stem plan the same
+    target). Existing targets are detected with the platform's own
+    `exists()`, so on case-insensitive file systems (Windows, macOS) a
+    differently-cased name is caught there too.
+    """
+    content = CaptionContent(content)
+    planned = []
+    existing = []
+    existing_set = set()
+    for image in images:
+        tags, description = image.tags, image.description
+        if content == CaptionContent.TAGS_AND_DESCRIPTION:
+            if not tags and not description:
+                continue
+        elif content == CaptionContent.TAGS_ONLY:
+            if not tags:
+                continue
+        elif not description:
+            continue
+        target = image.path.with_suffix('.txt')
+        if target.exists():
+            # Listed once even when two images of the same file stem plan
+            # the same target (`write_text_files` refuses that collision).
+            path_text = str(target)
+            if path_text not in existing_set:
+                existing_set.add(path_text)
+                existing.append(path_text)
+        planned.append((image, target,
+                        build_caption_text(tags, description, content,
+                                           tag_separator)))
+    return planned, existing
+
+
+def write_text_files(planned: list[tuple[Image, Path, str]]
+                     ) -> TextFileExportResult:
+    """
+    Write each planned text file, replacing whatever is already at its
+    target (the caller confirmed the overwrites). The files are written
+    with the same encoding the caption files use (`utf-8`, undecodable
+    characters replaced). Failures on individual images do not stop the
+    rest: they are recorded in the returned result.
+
+    Two images in the same folder with the same file stem (`a.png` and
+    `a.jpg`) plan the same `.txt` target — writing both in order would
+    silently lose the first one's caption. Every image of a colliding
+    target is recorded as a failure and none of them is written (no
+    arbitrary winner), so the summary reports the collision for the user
+    to resolve in the dataset.
+    """
+    result = TextFileExportResult()
+    target_counts = {}
+    for _image, target, _text in planned:
+        target_counts[target] = target_counts.get(target, 0) + 1
+    for image, target, text in planned:
+        if target_counts[target] > 1:
+            result.failed.append(
+                (image, 'another image in the same folder exports to the '
+                        'same .txt file, so neither was written'))
+            continue
+        try:
+            target.write_text(text, encoding='utf-8', errors='replace')
+        except OSError as exception:
+            result.failed.append((image, str(exception)))
+        else:
+            result.written.append(target)
+    return result

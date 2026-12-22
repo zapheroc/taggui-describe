@@ -109,7 +109,7 @@ see "Tests".
 
 ## Tests
 
-There is an in-repo pytest suite (`tests/`, 39 test files, ~1100 tests,
+There is an in-repo pytest suite (`tests/`, 41 test files, ~1175 tests,
 including 3 `slow` end-to-end pHash-scan tests). It verifies existing
 behavior — it is a regression net, not a spec. The full design, the
 per-module tier plan, and the measured numbers live in
@@ -259,7 +259,10 @@ taggui/models/proxy_tag_counter_model.py Sorting/filtering for the All Tags list
 taggui/models/image_tag_list_model.py    QStringListModel for one image's tags
 taggui/models/image_export.py        Export Images: copy/symlink/hard-link the
                                     image files into an output folder (unique
-                                    names) and write their caption files
+                                    names) and write their caption files; plus
+                                    the Write Text Files caption export
+                                    (`<stem>.txt` next to each image — tags /
+                                    description / both)
 taggui/models/tag_suggestion_model.py  TagSuggestionModel: the (tag, count)
                                     pairs behind the Add Tag box's completer
 taggui/auto_captioning/auto_captioning_model.py        ABC: prompt template vars,
@@ -299,10 +302,11 @@ taggui/auto_captioning/settings_group.py  SettingGroup enum (UI show/hide groups
 taggui/dialogs/*.py                      Find & Replace, Batch Reorder, Settings
                                    (storage backend + database path + keyboard
                                    shortcuts Configure row), Export Images,
-                                   Filter Help, Keyboard Shortcuts (the
-                                   bindings page), Find Duplicates (dual-mode
-                                   exact / pHash near-duplicate review
-                                   dialog), multi-image caption
+                                   Write Text Files (caption export for
+                                   training), Filter Help, Keyboard Shortcuts
+                                   (the bindings page), Find Duplicates
+                                   (dual-mode exact / pHash near-duplicate
+                                   review dialog), multi-image caption
                                    confirmation dialogs
 taggui/utils/*.py                        Settings helpers, Image dataclass,
                                    enums, thumbnail generation, QSettings-backed
@@ -1051,6 +1055,39 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   row and `setWidget` deletes the tile mid-event); cards are built in
   40-card chunks with `processEvents` between.
 
+### Write Text Files dialog
+
+Fork addition (`taggui/dialogs/write_text_files_dialog.py`, opened from
+`Tools` -> `Write Text Files...`): writes a `<stem>.txt` caption file
+**next to each image** in the chosen scope — the layout image-model
+training expects — holding its tags, its description, or both
+(`CaptionContent` in `models/image_export.py`; `plan_text_file_writes`
+plans the targets and lists the existing files at them,
+`write_text_files` writes them — the "Tags and description" text is
+byte-identical to `write_caption_file`'s format). Two images in the same
+folder with the same file stem (`a.png` + `a.jpg`) plan the same `.txt`:
+every image of a colliding target is reported as a failure and none is
+written, so no caption is silently lost. The app's own
+tags/descriptions and the database are never touched — a pure file write,
+so no undo entry, no `dataChanged`, no reload callback. Images whose
+selected content is empty are skipped (no file is written for them); the
+export is reported only when something failed or nothing was written at
+all (a clean export closes straight away, like Export Images). Existing
+text files at the planned targets are listed (capped at
+`MAX_LISTED_FILES`, like the Export Images dialog) and confirmed before
+being overwritten. **The tool is disabled in text-file storage mode**
+(`MainWindow._update_write_text_files_action`, synced at startup and in
+`_apply_storage_backend`): there the `.txt` files next to the images ARE
+the app's own storage, so writing only part of them would destroy the
+rest on the next reload — and the tool's purpose (exporting captions for
+training) does not apply, since the caption files already exist.
+Settings: `text_export_scope` (`'Filtered images'` default, a `Scope`
+value) and `text_export_content` (`'Tags and description'` default, a
+`CaptionContent` value). No default keyboard shortcut: the action is
+registered with the central `ShortcutManager` as `write_text_files`
+(Ctrl+Shift+E belongs to Export Images), so the user can bind it in the
+Keyboard Shortcuts dialog.
+
 ### Undo/redo and batch operations
 
 - Undo/redo is a **full snapshot** of all images' tags + descriptions
@@ -1225,7 +1262,7 @@ item falls back to `Path`.
 
 All user-facing bindings live in one central place:
 `taggui/utils/shortcut_manager.py`. `DEFAULT_SHORTCUT_SPECS` is the single
-catalog (id, dialog label, default sequences — 42 bindings: the menu
+catalog (id, dialog label, default sequences — 43 bindings: the menu
 actions, the Images-pane actions, and the window-wide navigation / zoom /
 pan / focus bindings); `ShortcutManager` registers the targets, resolves
 the configured sequences, applies them, persists user changes and resets
@@ -1334,6 +1371,10 @@ bindings.
   (`'Duplicates'` / `'Near Duplicates'`), `similarity_phash_max_distance`
   (6), `similarity_match_mirrored` (False), `similarity_show_ignored`
   (True) — see "Find Duplicates dialog".
+- Write Text Files dialog (fork): `text_export_scope`
+  (`'Filtered images'` default, a `Scope` value) and `text_export_content`
+  (`'Tags and description'` default, a `CaptionContent` value) — see
+  "Write Text Files dialog".
 - Image list sorting (fork): `image_list_sort_by` (`'Path'` default) and
   `image_list_sort_order` (`'Ascending'` default) — the "Sort by" row in
   the Images pane; see "Image list sorting".

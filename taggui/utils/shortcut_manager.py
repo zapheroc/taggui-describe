@@ -53,6 +53,10 @@ DEFAULT_SHORTCUT_SPECS: tuple[ShortcutSpec, ...] = (
     ShortcutSpec('remove_empty_tags', 'Remove Empty Tags', ('Ctrl+E',)),
     # Tools menu.
     ShortcutSpec('export_images', 'Export Images...', ('Ctrl+Shift+E',)),
+    # No default: Ctrl+Shift+E belongs to Export Images; the user can bind
+    # it in the dialog. The action is disabled in text-file storage mode
+    # (see `MainWindow._update_write_text_files_action`).
+    ShortcutSpec('write_text_files', 'Write Text Files...', ()),
     # No default: the natural candidates (Ctrl+D, Ctrl+Shift+D) are taken or
     # reserved; the user can bind it in the dialog.
     ShortcutSpec('find_duplicates', 'Find Duplicates...', ()),

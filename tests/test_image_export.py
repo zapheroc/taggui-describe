@@ -1,16 +1,19 @@
 """
 `models/image_export.py`: Export Images (copy / symlink / hard-link the
 image files into a flat output folder, writing caption files next to the
-exported copies).
+exported copies), and the Write Text Files caption export (a `<stem>.txt`
+written next to each image, holding its tags, its description, or both).
 """
 import os
 from pathlib import Path
 
 import pytest
 
-from models.image_export import (ExportMode, ExportResult, export_images,
+from models.image_export import (CaptionContent, ExportMode, ExportResult,
+                                 build_caption_text, export_images,
                                  is_in_place, list_existing_names,
-                                 plan_export_names, unique_name)
+                                 plan_export_names, plan_text_file_writes,
+                                 unique_name, write_text_files)
 from utils.image import Image
 
 from tests.helpers import make_image
@@ -620,3 +623,144 @@ def test_movable_sources_empty_when_move_is_off(tmp_path):
     source = make_image(tmp_path / 'src' / 'cat.jpg', random=False)
     result = export_images([_image(source)], ', ', tmp_path / 'out')
     assert result.movable_sources == []
+
+
+# --- build_caption_text -------------------------------------------------------------
+
+def test_build_caption_text_both_is_the_standard_format():
+    # The same bytes `write_caption_file` writes: tags joined by the
+    # separator, a blank line, the description.
+    assert build_caption_text(['cat', 'dog'], 'a cat',
+                              CaptionContent.TAGS_AND_DESCRIPTION, ', ') \
+        == 'cat, dog\n\na cat'
+
+
+def test_build_caption_text_writes_a_single_part():
+    assert build_caption_text(['cat', 'dog'], 'a cat',
+                              CaptionContent.TAGS_ONLY, ', ') == 'cat, dog'
+    assert build_caption_text(['cat', 'dog'], 'a cat',
+                              CaptionContent.DESCRIPTION_ONLY, ', ') \
+        == 'a cat'
+
+
+def test_build_caption_text_accepts_a_content_string():
+    # The enum value is the display text, so a stored setting round-trips.
+    assert build_caption_text(['cat'], '', CaptionContent.TAGS_ONLY, ', ') \
+        == build_caption_text(['cat'], '', 'Tags only', ', ')
+
+
+# --- plan_text_file_writes -----------------------------------------------------------
+
+def test_plan_text_files_targets_the_images_own_folder(tmp_path):
+    image = _image(tmp_path / 'cat.jpg', tags=['cat'], description='a cat')
+    planned, existing = plan_text_file_writes(
+        [image], CaptionContent.TAGS_AND_DESCRIPTION, ', ')
+    assert len(planned) == 1
+    assert planned[0][0] is image
+    assert planned[0][1] == tmp_path / 'cat.txt'
+    assert planned[0][2] == 'cat\n\na cat'
+    assert existing == []
+
+
+def test_plan_text_files_skips_the_empty_content(tmp_path):
+    # Both: skipped only when both parts are empty.
+    described_only = _image(tmp_path / 'a.jpg', description='desc')
+    tagged_only = _image(tmp_path / 'b.jpg', tags=['t'])
+    empty = _image(tmp_path / 'c.jpg')
+    planned, _existing = plan_text_file_writes(
+        [described_only, tagged_only, empty],
+        CaptionContent.TAGS_AND_DESCRIPTION, ', ')
+    assert [image.path for image, _path, _text in planned] == [
+        tmp_path / 'a.jpg', tmp_path / 'b.jpg']
+    # Tags only: an untagged image is skipped even with a description.
+    planned, _existing = plan_text_file_writes(
+        [described_only, tagged_only], CaptionContent.TAGS_ONLY, ', ')
+    assert [image.path for image, _path, _text in planned] == [
+        tmp_path / 'b.jpg']
+    # Description only: the other way around.
+    planned, _existing = plan_text_file_writes(
+        [described_only, tagged_only],
+        CaptionContent.DESCRIPTION_ONLY, ', ')
+    assert [image.path for image, _path, _text in planned] == [
+        tmp_path / 'a.jpg']
+
+
+def test_plan_text_files_lists_existing_targets(tmp_path):
+    # A caption file already next to the image: the overwrite is listed
+    # (the dialog confirms it before writing).
+    (tmp_path / 'cat.txt').write_text('old')
+    image = _image(tmp_path / 'cat.jpg', tags=['cat'])
+    _planned, existing = plan_text_file_writes(
+        [image], CaptionContent.TAGS_ONLY, ', ')
+    assert existing == [str(tmp_path / 'cat.txt')]
+
+
+def test_plan_text_files_an_empty_selection_plans_nothing(tmp_path):
+    image = _image(tmp_path / 'cat.jpg')
+    planned, existing = plan_text_file_writes(
+        [image], CaptionContent.TAGS_AND_DESCRIPTION, ', ')
+    assert planned == []
+    assert existing == []
+
+
+# --- write_text_files ----------------------------------------------------------------
+
+def test_write_text_files_writes_the_planned_files(tmp_path):
+    first = _image(tmp_path / 'a.jpg', tags=['a'])
+    second = _image(tmp_path / 'b.jpg', description='b desc')
+    planned, _existing = plan_text_file_writes(
+        [first, second], CaptionContent.TAGS_AND_DESCRIPTION, ', ')
+    result = write_text_files(planned)
+    assert result.failed == []
+    assert result.written == [tmp_path / 'a.txt', tmp_path / 'b.txt']
+    assert (tmp_path / 'a.txt').read_text() == 'a\n\n'
+    assert (tmp_path / 'b.txt').read_text() == '\n\nb desc'
+
+
+def test_write_text_files_replaces_an_existing_file(tmp_path):
+    (tmp_path / 'a.txt').write_text('old content')
+    image = _image(tmp_path / 'a.jpg', tags=['a'])
+    planned, existing = plan_text_file_writes(
+        [image], CaptionContent.TAGS_ONLY, ', ')
+    assert existing == [str(tmp_path / 'a.txt')]  # detected ...
+    result = write_text_files(planned)
+    assert result.failed == []
+    assert (tmp_path / 'a.txt').read_text() == 'a'
+
+
+def test_write_text_files_a_directory_target_is_a_failure(tmp_path):
+    (tmp_path / 'bad.txt').mkdir()  # a directory in the way
+    good = _image(tmp_path / 'good.jpg', tags=['g'])
+    bad = _image(tmp_path / 'bad.jpg', tags=['b'])
+    planned, _existing = plan_text_file_writes(
+        [good, bad], CaptionContent.TAGS_ONLY, ', ')
+    result = write_text_files(planned)
+    assert len(result.failed) == 1
+    assert result.failed[0][0].path == bad.path
+    # The other image is written normally.
+    assert tmp_path / 'good.txt' in result.written
+
+
+def test_write_text_files_same_stem_targets_collide(tmp_path):
+    # `a.png` and `a.jpg` in the same folder plan the same `a.txt`.
+    first = _image(tmp_path / 'a.png', tags=['a'])
+    second = _image(tmp_path / 'a.jpg', tags=['b'])
+    planned, _existing = plan_text_file_writes(
+        [first, second], CaptionContent.TAGS_ONLY, ', ')
+    assert [target for _image, target, _text in planned] == [
+        tmp_path / 'a.txt', tmp_path / 'a.txt']
+    result = write_text_files(planned)
+    # Neither is written (no arbitrary winner); both are reported.
+    assert result.written == []
+    assert len(result.failed) == 2
+    assert 'same .txt file' in result.failed[0][1]
+    assert not (tmp_path / 'a.txt').exists()
+
+
+def test_plan_text_files_lists_a_colliding_target_once(tmp_path):
+    (tmp_path / 'a.txt').write_text('old')
+    first = _image(tmp_path / 'a.png', tags=['a'])
+    second = _image(tmp_path / 'a.jpg', tags=['b'])
+    _planned, existing = plan_text_file_writes(
+        [first, second], CaptionContent.TAGS_ONLY, ', ')
+    assert existing == [str(tmp_path / 'a.txt')]

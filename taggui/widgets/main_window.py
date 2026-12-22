@@ -17,6 +17,7 @@ from dialogs.export_images_dialog import ExportImagesDialog
 from dialogs.find_and_replace_dialog import FindAndReplaceDialog
 from dialogs.keyboard_shortcuts_dialog import KeyboardShortcutsDialog
 from dialogs.settings_dialog import SettingsDialog
+from dialogs.write_text_files_dialog import WriteTextFilesDialog
 from models.image_list_model import (ImageListModel, RefreshScanner,
                                      get_image_suffixes)
 from models.image_storage import (get_database_path, get_database_tag_names,
@@ -668,6 +669,10 @@ class MainWindow(QMainWindow):
         """
         self.settings.setValue('storage_backend', new_mode)
         self.image_list_model.set_storage(get_image_storage())
+        # The Write Text Files tool is database-mode only (see
+        # `_update_write_text_files_action`): its enabled state follows
+        # the active storage.
+        self._update_write_text_files_action()
         # Reload the directory (if one is loaded) so that the in-memory
         # tags and descriptions come from the new storage. Without this, the
         # data that was loaded from the old storage would keep being
@@ -882,6 +887,25 @@ class MainWindow(QMainWindow):
         export_images_dialog.exec()
 
     @Slot()
+    def show_write_text_files_dialog(self):
+        write_text_files_dialog = WriteTextFilesDialog(
+            parent=self, image_list_model=self.image_list_model)
+        write_text_files_dialog.exec()
+
+    def _update_write_text_files_action(self):
+        """Sync the 'Write Text Files...' menu action's enabled state with
+        the active storage backend.
+
+        The tool is disabled in text-file storage mode: there the `.txt`
+        files next to the images ARE the app's own storage (the tags and
+        the description live in them), so writing only part of them would
+        destroy the rest on the next reload — and the tool's purpose
+        (exporting captions for image-model training) does not apply,
+        since the caption files already exist next to the images."""
+        self.write_text_files_action.setEnabled(
+            self.image_list_model.storage.shared_content_records)
+
+    @Slot()
     def show_find_duplicates_dialog(self):
         # Imported here (not at the top of the module) so the dialog's
         # dependencies (numpy in `models.similarity`, imagehash/scipy in the
@@ -1073,6 +1097,20 @@ class MainWindow(QMainWindow):
         self.export_images_action.triggered.connect(
             self.show_export_images_dialog)
         tools_menu.addAction(self.export_images_action)
+        # Disabled in text-file storage mode (see
+        # `_update_write_text_files_action`): there the caption files next
+        # to the images are the app's own storage, and writing only part of
+        # them would destroy the rest. No default keyboard shortcut either
+        # (Ctrl+Shift+E belongs to Export Images); the user can bind it in
+        # the Keyboard Shortcuts dialog.
+        self.write_text_files_action = QAction('Write Text Files...',
+                                               parent=self)
+        self.shortcut_manager.register_action('write_text_files',
+                                              self.write_text_files_action)
+        self.write_text_files_action.triggered.connect(
+            self.show_write_text_files_dialog)
+        tools_menu.addAction(self.write_text_files_action)
+        self._update_write_text_files_action()
         # No default keyboard shortcut: the natural candidates (Ctrl+D,
         # Ctrl+Shift+D) are taken or reserved; the user can bind it in the
         # Keyboard Shortcuts dialog. The dialog's module (and its

@@ -427,6 +427,41 @@ def test_on_database_changed_repoints_storage_and_invalidates_cache(
     assert main_window._tag_names_generation == 2
 
 
+# --- Write Text Files: database-mode only ------------------------------------------
+
+def test_write_text_files_menu_placement(main_window):
+    # The tool sits in the Tools menu, right behind Export Images.
+    menu_bar = main_window.menuBar()
+    tools_menu = next(action.menu() for action in menu_bar.actions()
+                      if action.text() == 'Tools')
+    texts = [action.text() for action in tools_menu.actions()]
+    assert (texts.index('Write Text Files...')
+            == texts.index('Export Images...') + 1)
+
+
+def test_write_text_files_action_follows_the_storage_backend(
+        main_window, monkeypatch):
+    """The 'Write Text Files...' tool is disabled in text-file storage mode:
+    there the caption files next to the images ARE the app's own storage, so
+    writing only part of them would destroy the rest (see
+    `MainWindow._update_write_text_files_action`). Its enabled state follows
+    the active storage, including across a backend switch."""
+    import widgets.main_window as main_window_module
+    # The switch's invalidation would otherwise start a real worker that
+    # queries the real database.
+    monkeypatch.setattr(main_window_module, 'get_database_tag_names',
+                        lambda path: [])
+    messages = []
+    monkeypatch.setattr(QMessageBox, 'information',
+                        staticmethod(lambda *args: messages.append(args)))
+    # Database mode (the default): the tool is enabled.
+    assert main_window.write_text_files_action.isEnabled()
+    main_window._apply_storage_backend('text')
+    assert not main_window.write_text_files_action.isEnabled()
+    main_window._apply_storage_backend('sqlite')
+    assert main_window.write_text_files_action.isEnabled()
+
+
 # --- Captioning run: the deferred All Tags view reset ---------------------------
 
 def test_on_is_captioning_changed_defers_and_flushes(main_window):
