@@ -2,9 +2,11 @@ import sqlite3
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal, Slot
-from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QVBoxLayout)
+from PySide6.QtGui import QFont, QPalette
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog,
+                               QFrame, QGridLayout, QHBoxLayout, QLabel,
+                               QLineEdit, QMessageBox, QPushButton,
+                               QScrollArea, QStyle, QVBoxLayout, QWidget)
 
 from models.image_storage import (clear_database, get_database_path,
                                   get_default_database_path, migrate_database)
@@ -13,6 +15,52 @@ from utils.settings_widgets import (SettingsBigCheckBox, SettingsLineEdit,
                                     SettingsSpinBox)
 from utils.thumbnail_cache import clear_cache, has_cache_files
 from utils.utils import get_confirmation_dialog_reply, pluralize
+
+
+class SettingsSection(QFrame):
+    """A card-style settings section: a centered bold title above a grid of
+    setting rows, grouping the dialog's settings by similarity (like
+    taggui-plus's settings menu). The card's colors are derived from the
+    palette — it sits slightly above the window background in any theme —
+    so no light/dark branch is needed (the app has no theme setting).
+    """
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.title = title
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(10)
+
+        title_label = QLabel(title)
+        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_font = QFont(self.font())
+        title_font.setBold(True)
+        if title_font.pointSize() > 0:
+            title_font.setPointSize(title_font.pointSize() + 1)
+        title_label.setFont(title_font)
+        layout.addWidget(title_label)
+
+        # Column 0: labels (right-aligned), column 1: values (left-aligned).
+        # The dialog gives every section the same column-0 minimum width
+        # after all sections are built, so the labels' right edges — and the
+        # values' left edges — line up across sections.
+        self.grid_layout = QGridLayout()
+        layout.addLayout(self.grid_layout)
+
+        window_color = self.palette().color(QPalette.ColorRole.Window)
+        mid_color = self.palette().color(QPalette.ColorRole.Mid)
+        # The card sits slightly above the window background — the same
+        # relationship taggui-plus's hardcoded card colors have — lifted
+        # further in a dark theme so it stays distinguishable.
+        factor = 104 if window_color.lightness() > 50 else 112
+        card_color = window_color.lighter(factor)
+        self.setStyleSheet(
+            f'SettingsSection {{'
+            f' background-color: {card_color.name()};'
+            f' border: 1px solid {mid_color.name()};'
+            f' border-radius: 8px;'
+            f'}}')
 
 
 class SettingsDialog(QDialog):
@@ -43,8 +91,35 @@ class SettingsDialog(QDialog):
         self.settings = get_settings()
         self.setWindowTitle('Settings')
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(20)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # The grouped sections are much taller than the old single grid, so
+        # they live in a scroll area (like taggui-plus's settings menu) and
+        # the restart warning stays below it, visible at any scroll position.
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout.addWidget(scroll_area)
+
+        content_widget = QWidget()
+        scroll_area.setWidget(content_widget)
+        content_layout = QVBoxLayout(content_widget)
+        content_layout.setContentsMargins(20, 20, 20, 20)
+        content_layout.setSpacing(12)
+
+        # The card-style sections, in order (the tests and the label-column
+        # alignment below enumerate them).
+        self.sections: list[SettingsSection] = []
+
+        def add_section(title: str) -> QGridLayout:
+            """Add a card-style section and return its grid layout."""
+            section = SettingsSection(title)
+            self.sections.append(section)
+            content_layout.addWidget(section)
+            return section.grid_layout
 
         # Kept as variables (unlike the other row labels) so that the
         # resolution-badge appearance controls and their labels can be
@@ -53,28 +128,6 @@ class SettingsDialog(QDialog):
             'Resolution badge text size (pt)')
         resolution_badge_transparency_label = QLabel(
             'Resolution badge background transparency (%)')
-
-        grid_layout = QGridLayout()
-        grid_layout.addWidget(QLabel('Font size (pt)'), 0, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('File types to show in image list'), 1, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Image width in image list (px)'), 2, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Show resolution badge'), 3, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(resolution_badge_font_size_label, 4, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(resolution_badge_transparency_label, 5, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Tag separator (\\n for newline)'), 6, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Insert space after tag separator'), 7, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Show tag autocomplete suggestions'),
-                              8, 0, Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(QLabel('Auto-captioning models directory'), 9, 0,
-                              Qt.AlignmentFlag.AlignRight)
 
         font_size_spin_box = SettingsSpinBox(
             key='font_size', default=DEFAULT_SETTINGS['font_size'],
@@ -288,106 +341,203 @@ class SettingsDialog(QDialog):
         # same location is not migrated again on repeated commits.
         self._last_database_location = self._effective_database_location()
 
-        grid_layout.addWidget(font_size_spin_box, 0, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(file_types_line_edit, 1, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(image_list_image_width_spin_box, 2, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(show_resolution_badge_check_box, 3, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(resolution_badge_font_size_spin_box, 4, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(resolution_badge_transparency_spin_box, 5, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(tag_separator_line_edit, 6, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(self.insert_space_after_tag_separator_check_box,
-                              7, 1, Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(autocomplete_tags_check_box, 8, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(self.models_directory_line_edit, 9, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(models_directory_button, 10, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('llama-server binary path'), 11, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.llama_server_path_line_edit, 11, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Max image preview zoom (x)'), 12, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(max_image_preview_zoom_spin_box, 12, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(
-            QLabel('Auto-focus Add Tag box when typing in Images pane'), 13, 0,
-            Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(type_to_add_tag_check_box, 13, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(
+        # General: the app-wide settings.
+        general_layout = add_section('General')
+        general_layout.addWidget(QLabel('Font size (pt)'), 0, 0,
+                                 Qt.AlignmentFlag.AlignRight)
+        general_layout.addWidget(font_size_spin_box, 0, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+        general_layout.addWidget(QLabel('Keyboard shortcuts'), 1, 0,
+                                 Qt.AlignmentFlag.AlignRight)
+        general_layout.addWidget(self.keyboard_shortcuts_button, 1, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+
+        # Images pane: the list's appearance and behavior.
+        images_layout = add_section('Images Pane')
+        images_layout.addWidget(QLabel('File types to show in image list'),
+                                0, 0, Qt.AlignmentFlag.AlignRight)
+        images_layout.addWidget(file_types_line_edit, 0, 1,
+                                Qt.AlignmentFlag.AlignLeft)
+        images_layout.addWidget(QLabel('Image width in image list (px)'),
+                                1, 0, Qt.AlignmentFlag.AlignRight)
+        images_layout.addWidget(image_list_image_width_spin_box, 1, 1,
+                                Qt.AlignmentFlag.AlignLeft)
+        images_layout.addWidget(QLabel('Show resolution badge'),
+                                2, 0, Qt.AlignmentFlag.AlignRight)
+        images_layout.addWidget(show_resolution_badge_check_box, 2, 1,
+                                Qt.AlignmentFlag.AlignLeft)
+        images_layout.addWidget(resolution_badge_font_size_label,
+                                3, 0, Qt.AlignmentFlag.AlignRight)
+        images_layout.addWidget(resolution_badge_font_size_spin_box,
+                                3, 1, Qt.AlignmentFlag.AlignLeft)
+        images_layout.addWidget(resolution_badge_transparency_label,
+                                4, 0, Qt.AlignmentFlag.AlignRight)
+        images_layout.addWidget(resolution_badge_transparency_spin_box,
+                                4, 1, Qt.AlignmentFlag.AlignLeft)
+        images_layout.addWidget(
+            QLabel('Auto-focus Add Tag box when typing in Images pane'),
+            5, 0, Qt.AlignmentFlag.AlignRight)
+        images_layout.addWidget(type_to_add_tag_check_box, 5, 1,
+                                Qt.AlignmentFlag.AlignLeft)
+        images_layout.addWidget(QLabel('Max image preview zoom (x)'),
+                                6, 0, Qt.AlignmentFlag.AlignRight)
+        images_layout.addWidget(max_image_preview_zoom_spin_box, 6, 1,
+                                Qt.AlignmentFlag.AlignLeft)
+
+        # Multi-image preview: the variant grid and its overlay.
+        preview_layout = add_section('Multi-Image Preview')
+        preview_layout.addWidget(
             QLabel('Group tags & show grid when multiple images are selected'),
-            14, 0, Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(variant_grid_view_check_box, 14, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(
-            QLabel('Max grid cells for multi-image preview'), 15, 0,
+            0, 0, Qt.AlignmentFlag.AlignRight)
+        preview_layout.addWidget(variant_grid_view_check_box, 0, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+        preview_layout.addWidget(
+            QLabel('Max grid cells for multi-image preview'), 1, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(variant_grid_cell_cap_spin_box, 15, 1,
+        preview_layout.addWidget(variant_grid_cell_cap_spin_box, 1, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+        preview_layout.addWidget(QLabel('Show grid page/count overlay'),
+                                 2, 0, Qt.AlignmentFlag.AlignRight)
+        preview_layout.addWidget(show_grid_overlay_check_box, 2, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+        preview_layout.addWidget(grid_overlay_font_size_label, 3, 0,
+                                 Qt.AlignmentFlag.AlignRight)
+        preview_layout.addWidget(grid_overlay_font_size_spin_box, 3, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+        preview_layout.addWidget(grid_overlay_transparency_label, 4, 0,
+                                 Qt.AlignmentFlag.AlignRight)
+        preview_layout.addWidget(grid_overlay_transparency_spin_box, 4, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+
+        # Tags: the separator and the tag editing behavior.
+        tags_layout = add_section('Tags')
+        tags_layout.addWidget(QLabel('Tag separator (\\n for newline)'),
+                              0, 0, Qt.AlignmentFlag.AlignRight)
+        tags_layout.addWidget(tag_separator_line_edit, 0, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Show grid page/count overlay'), 16, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(show_grid_overlay_check_box, 16, 1,
+        tags_layout.addWidget(QLabel('Insert space after tag separator'),
+                              1, 0, Qt.AlignmentFlag.AlignRight)
+        tags_layout.addWidget(self.insert_space_after_tag_separator_check_box,
+                              1, 1, Qt.AlignmentFlag.AlignLeft)
+        tags_layout.addWidget(QLabel('Show tag autocomplete suggestions'),
+                              2, 0, Qt.AlignmentFlag.AlignRight)
+        tags_layout.addWidget(autocomplete_tags_check_box, 2, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(grid_overlay_font_size_label, 17, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(grid_overlay_font_size_spin_box, 17, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(grid_overlay_transparency_label, 18, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(grid_overlay_transparency_spin_box, 18, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(
-            QLabel('Tags and descriptions storage'), 19, 0,
+
+        # Auto-captioning: the models and the llama-server backend.
+        captioning_layout = add_section('Auto-Captioning')
+        captioning_layout.addWidget(
+            QLabel('Auto-captioning models directory'), 0, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.storage_backend_combo, 19, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Database location'), 20, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.database_location_line_edit, 20, 1,
-                              Qt.AlignmentFlag.AlignLeft)
+        captioning_layout.addWidget(self.models_directory_line_edit, 0, 1,
+                                    Qt.AlignmentFlag.AlignLeft)
+        captioning_layout.addWidget(models_directory_button, 1, 1,
+                                    Qt.AlignmentFlag.AlignLeft)
+        captioning_layout.addWidget(QLabel('llama-server binary path'),
+                                    2, 0, Qt.AlignmentFlag.AlignRight)
+        captioning_layout.addWidget(self.llama_server_path_line_edit,
+                                    2, 1, Qt.AlignmentFlag.AlignLeft)
+
+        # Storage: where the tags and descriptions live.
+        storage_layout = add_section('Storage')
+        storage_layout.addWidget(QLabel('Tags and descriptions storage'),
+                                 0, 0, Qt.AlignmentFlag.AlignRight)
+        storage_layout.addWidget(self.storage_backend_combo, 0, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+        storage_layout.addWidget(QLabel('Database location'), 1, 0,
+                                 Qt.AlignmentFlag.AlignRight)
+        storage_layout.addWidget(self.database_location_line_edit, 1, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
         location_buttons = QHBoxLayout()
         location_buttons.setSpacing(8)
         location_buttons.addWidget(self.database_location_button)
         location_buttons.addWidget(self.database_default_button)
-        location_buttons.addStretch()
-        grid_layout.addLayout(location_buttons, 21, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(clear_database_button, 22, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(
-            QLabel('Thumbnail cache max size (MB)'), 23, 0,
-            Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(thumbnail_cache_max_size_spin_box, 23, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(clear_thumbnail_cache_button, 24, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Keyboard shortcuts'), 25, 0,
-                              Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.keyboard_shortcuts_button, 25, 1,
-                              Qt.AlignmentFlag.AlignLeft)
-        layout.addLayout(grid_layout)
+        # Deliberately no addStretch() here: a stretch item inside a nested
+        # layout makes QGridLayout give the whole extra width to column 1
+        # (column 0 stays at its minimum), so the labels and values stop
+        # lining up with the other sections when the dialog is widened.
+        # Without it the buttons stay left-aligned in the column anyway,
+        # and the grid distributes the extra width like every other section.
+        storage_layout.addLayout(location_buttons, 2, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
+        storage_layout.addWidget(clear_database_button, 3, 1,
+                                 Qt.AlignmentFlag.AlignLeft)
 
-        # Prevent the grid layout from moving to the center when the warning
-        # label is hidden.
-        layout.addStretch()
+        # Thumbnail cache: derived data, regenerated as needed.
+        cache_layout = add_section('Thumbnail Cache')
+        cache_layout.addWidget(QLabel('Thumbnail cache max size (MB)'),
+                                0, 0, Qt.AlignmentFlag.AlignRight)
+        cache_layout.addWidget(thumbnail_cache_max_size_spin_box, 0, 1,
+                                Qt.AlignmentFlag.AlignLeft)
+        cache_layout.addWidget(clear_thumbnail_cache_button, 1, 1,
+                                Qt.AlignmentFlag.AlignLeft)
+
+        # Give every section the same column minimums so the labels' right
+        # edges — and the values' left edges — line up across sections, like
+        # the single shared columns of the old single-grid layout: column 0
+        # the widest label plus a little breathing room, column 1 the widest
+        # value's minimum. Column 1 is forced to that common minimum on every
+        # section rather than left to each section's own contents: at the
+        # default width the grid is exactly as wide as the widest section needs
+        # (the 400px line edits), so a section of narrow values would spend its
+        # spare width growing column 0 past the wide-value sections'.
+        label_width = 0
+        value_width = 0
+        for section in self.sections:
+            grid = section.grid_layout
+            for row in range(grid.rowCount()):
+                item = grid.itemAtPosition(row, 0)
+                if item is not None and item.widget() is not None:
+                    label_width = max(label_width,
+                                      item.widget().sizeHint().width())
+                value_item = grid.itemAtPosition(row, 1)
+                if value_item is not None:
+                    value_width = max(value_width,
+                                      value_item.minimumSize().width())
+        for section in self.sections:
+            section.grid_layout.setColumnMinimumWidth(0, label_width + 12)
+            section.grid_layout.setColumnMinimumWidth(1, value_width)
+
+        # Keep the sections at the top when the viewport is taller than
+        # their content (the warning label hidden).
+        content_layout.addStretch()
+
+        # The restart warning sits below the scroll area so it stays visible
+        # at any scroll position.
         self.restart_warning = ('Restart the application to apply the new '
                                 'settings.')
         self.warning_label = QLabel(self.restart_warning)
         self.warning_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.warning_label.setContentsMargins(12, 6, 12, 10)
         self.warning_label.setStyleSheet('color: red;')
         layout.addWidget(self.warning_label)
-        # Fix the size of the dialog to its size when the warning label is
-        # shown.
-        self.setFixedSize(self.sizeHint())
+        # Compute the size from the content widget: the scroll area's own
+        # size hint does not reflect the content's size (it reports the
+        # viewport size), so the dimensions come from the content's minimum
+        # size — the sections never shrink below it — plus room for the
+        # vertical scrollbar when it appears, and the warning label's
+        # height (so showing the warning does not make the scrollbar
+        # appear). Both dimensions stay resizable within safe bounds: the
+        # width down to `width` (shrinking below it would clip the rows,
+        # the horizontal scrollbar is off) and the height down to one
+        # section card plus the warning, so edge-dragging and maximizing
+        # agree on what the window can do; widening only adds empty space
+        # beside the values. The height starts capped to the available
+        # screen height, so the dialog fits a smaller monitor by default.
+        width = (content_widget.minimumSizeHint().width()
+                 + QApplication.style().pixelMetric(
+                     QStyle.PixelMetric.PM_ScrollBarExtent))
+        height = (content_widget.minimumSizeHint().height()
+                  + self.warning_label.sizeHint().height())
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            height = min(height, screen.availableGeometry().height() - 40)
+        self.setMinimumWidth(width)
+        self.setMinimumHeight(
+            self.warning_label.sizeHint().height()
+            + min(section.minimumSizeHint().height()
+                  for section in self.sections))
+        self.resize(width, height)
         self.warning_label.hide()
 
     @Slot()
