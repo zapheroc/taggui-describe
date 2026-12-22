@@ -1064,8 +1064,10 @@ training expects — holding its tags, its description, or both
 (`CaptionContent` in `models/image_export.py`; `plan_text_file_writes`
 plans the targets and lists the existing files at them,
 `write_text_files` writes them — the "Tags and description" text is
-byte-identical to `write_caption_file`'s format). Two images in the same
-folder with the same file stem (`a.png` + `a.jpg`) plan the same `.txt`:
+built by the same `build_caption_file_text` (`models/image_storage.py`)
+that `write_caption_file` uses, so the format cannot drift). Two images
+in the same folder with the same file stem (`a.png` + `a.jpg`) plan the
+same `.txt`:
 every image of a colliding target is reported as a failure and none is
 written, so no caption is silently lost. The app's own
 tags/descriptions and the database are never touched — a pure file write,

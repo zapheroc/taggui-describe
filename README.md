@@ -27,6 +27,8 @@ models.
 - Caption models that run on llama.cpp through a prebuilt `llama-server`
   binary, including Gemma 4 31B, Qwen 3.8 27B, and Qwen4 35B
 - Batch tag operations for renaming, deleting, and sorting tags
+- `Write Text Files...`: writes a `.txt` caption file next to each image —
+  its tags, description, or both — for image-model training
 - Tagging near-identical (variant) images together, with a synchronized grid preview
 - Advanced image list filtering
 - Image list sorting by path, name, file size, resolution, tag count,
@@ -703,7 +705,8 @@ The `File` menu contains `Load Directory` (`Ctrl`+`L`), `Reload Directory`
 (`F5` or `Ctrl`+`Shift`+`L`), `Settings` (`Ctrl`+`Alt`+`S`), and `Exit`
 (`Ctrl`+`W`).
 The `Tools` menu contains `Export Images...` (see
-[Export Images](#export-images)) and `Find Duplicates...` (see
+[Export Images](#export-images)), `Write Text Files...` (see
+[Write Text Files](#write-text-files)), and `Find Duplicates...` (see
 [Find Duplicates](#find-duplicates)).
 
 ### Customizing keyboard shortcuts
@@ -813,6 +816,28 @@ This is useful for sharing a dataset with someone who does not use TagGUI.
 If two images would land on the same file name, the later ones are renamed
 (`cat.jpg`, `cat_1.jpg`, ...) so that nothing is overwritten.
 Images with no tags and no description do not get a caption file.
+
+## Write Text Files
+
+Use **`Tools` -> `Write Text Files...`** to write a `.txt` caption file
+**next to each image** — the image's file name with a `.txt` extension —
+holding its tags, its description, or both.
+This is the layout image-model training expects, and the files are written
+for use outside TagGUI: the app's own tags and descriptions are not changed.
+
+- **Scope** — which images to write files for: `All images`, `Filtered
+  images`, or `Selected images`.
+- **Content** — what each file holds: `Tags and description` (the default:
+  the tags, then a blank line, then the description), `Tags only`, or
+  `Description only`.
+
+Images whose chosen content is empty are skipped, and existing files at a
+planned target are listed and confirmed before they are overwritten.
+
+> [!NOTE]
+> The tool is only available in database storage mode. In text-file mode the
+> `.txt` files next to the images are TagGUI's own storage, and writing only
+> part of them would destroy the rest on the next reload.
 
 ## Duplicate files
 

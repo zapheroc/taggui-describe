@@ -14,6 +14,7 @@ from models.image_export import (CaptionContent, ExportMode, ExportResult,
                                  is_in_place, list_existing_names,
                                  plan_export_names, plan_text_file_writes,
                                  unique_name, write_text_files)
+from models.image_storage import write_caption_file
 from utils.image import Image
 
 from tests.helpers import make_image
@@ -627,12 +628,17 @@ def test_movable_sources_empty_when_move_is_off(tmp_path):
 
 # --- build_caption_text -------------------------------------------------------------
 
-def test_build_caption_text_both_is_the_standard_format():
-    # The same bytes `write_caption_file` writes: tags joined by the
-    # separator, a blank line, the description.
+def test_build_caption_text_both_is_the_standard_format(tmp_path):
+    # The standard caption format: pinned to the spec bytes AND tied to a
+    # real `write_caption_file` write, so a format change on either side
+    # fails this test.
+    caption_path = write_caption_file(tmp_path / 'cat.jpg', ['cat', 'dog'],
+                                      'a cat', ', ')
+    written = caption_path.read_text()
     assert build_caption_text(['cat', 'dog'], 'a cat',
                               CaptionContent.TAGS_AND_DESCRIPTION, ', ') \
-        == 'cat, dog\n\na cat'
+        == written
+    assert written == 'cat, dog\n\na cat'
 
 
 def test_build_caption_text_writes_a_single_part():

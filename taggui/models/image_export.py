@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from models.image_storage import write_caption_file
+from models.image_storage import (build_caption_file_text,
+                                  write_caption_file)
 from utils.image import Image
 
 
@@ -336,12 +337,13 @@ def build_caption_text(tags: list[str], description: str,
     The text one image's caption file gets for the given content choice.
 
     `TAGS_AND_DESCRIPTION` is the standard caption format — the tags joined
-    by the tag separator, a blank line, the description (the same bytes
-    `write_caption_file` writes). The other choices write a single part.
+    by the tag separator, a blank line, the description: built by the same
+    `build_caption_file_text` `write_caption_file` uses, so the two writers
+    cannot drift apart. The other choices write a single part.
     """
     content = CaptionContent(content)
     if content == CaptionContent.TAGS_AND_DESCRIPTION:
-        return tag_separator.join(tags) + '\n\n' + description
+        return build_caption_file_text(tags, description, tag_separator)
     if content == CaptionContent.TAGS_ONLY:
         return tag_separator.join(tags)
     return description

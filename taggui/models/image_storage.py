@@ -248,6 +248,18 @@ def read_caption_file(image_path: Path,
     return tags, description.strip()
 
 
+def build_caption_file_text(tags: list[str], description: str,
+                            tag_separator: str) -> str:
+    """
+    The standard caption file text: the tags joined by the tag separator,
+    then a blank line, then the description. The single source of the
+    format: `write_caption_file` and the Write Text Files export
+    (`models/image_export.build_caption_text`) both build their text
+    through it, so the two writers cannot drift apart.
+    """
+    return tag_separator.join(tags) + '\n\n' + description
+
+
 def write_caption_file(image_path: Path, tags: list[str], description: str,
                        tag_separator: str) -> Path:
     """
@@ -256,7 +268,7 @@ def write_caption_file(image_path: Path, tags: list[str], description: str,
     line, then the description). Return the path of the caption file.
     """
     text_file_path = image_path.with_suffix('.txt')
-    image_text = tag_separator.join(tags) + '\n\n' + description
+    image_text = build_caption_file_text(tags, description, tag_separator)
     text_file_path.write_text(image_text, encoding='utf-8', errors='replace')
     return text_file_path
 
