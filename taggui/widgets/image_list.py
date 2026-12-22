@@ -9,9 +9,9 @@ from pathlib import Path
 from PySide6.QtCore import (QByteArray, QFile, QItemSelection,
                             QItemSelectionModel, QItemSelectionRange,
                             QModelIndex, QRect, QSize, QUrl, Qt, Signal, Slot)
-from PySide6.QtGui import (QColor, QContextMenuEvent, QDesktopServices,
-                           QFont, QFontMetrics, QIcon, QPainter, QKeyEvent,
-                           QPalette, QPen, QPixmap)
+from PySide6.QtGui import (QAction, QColor, QContextMenuEvent,
+                           QDesktopServices, QFont, QFontMetrics, QIcon,
+                           QPainter, QKeyEvent, QPalette, QPen, QPixmap)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget,
                                QFileDialog, QHBoxLayout, QLabel, QLineEdit,
@@ -674,12 +674,15 @@ class ImageListView(QListView):
         # the defaults).
         self.refresh_resolution_badge_style()
 
-        invert_selection_action = self.addAction('Invert Selection')
-        invert_selection_action.setShortcut('Ctrl+I')
-        invert_selection_action.triggered.connect(self.invert_selection)
-        copy_tags_action = self.addAction('Copy Tags')
-        copy_tags_action.setShortcut('Ctrl+C')
-        copy_tags_action.triggered.connect(
+        # The shortcuts set here are just the defaults; the central
+        # `ShortcutManager` (registered via `get_shortcut_actions`) applies
+        # the configured sequences on startup and after every change.
+        self.invert_selection_action = self.addAction('Invert Selection')
+        self.invert_selection_action.setShortcut('Ctrl+I')
+        self.invert_selection_action.triggered.connect(self.invert_selection)
+        self.copy_tags_action = self.addAction('Copy Tags')
+        self.copy_tags_action.setShortcut('Ctrl+C')
+        self.copy_tags_action.triggered.connect(
             self.copy_selected_image_tags)
         self.paste_tags_action = self.addAction('Paste Tags')
         self.paste_tags_action.setShortcut('Ctrl+V')
@@ -732,12 +735,22 @@ class ImageListView(QListView):
         self.open_in_folder_action.setShortcut('Ctrl+Shift+O')
         self.open_in_folder_action.triggered.connect(self.open_in_folder)
 
+        self.select_all_images_action = self.addAction('Select All Images')
+        self.select_all_images_action.setShortcut('Ctrl+A')
+        # Scope Ctrl+A to the Images pane so it doesn't fire window-wide.
+        # Without this (the default WindowShortcut context), pressing Ctrl+A
+        # while a tag list has focus would select all images instead of all
+        # tags. The ShortcutManager re-applies the configured sequence on
+        # startup; the scoped context stays.
+        self.select_all_images_action.setShortcutContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.select_all_images_action.triggered.connect(self.selectAll)
+
         self.context_menu = QMenu(self)
-        self.context_menu.addAction('Select All Images', self.selectAll,
-                                    shortcut='Ctrl+A')
-        self.context_menu.addAction(invert_selection_action)
+        self.context_menu.addAction(self.select_all_images_action)
+        self.context_menu.addAction(self.invert_selection_action)
         self.context_menu.addSeparator()
-        self.context_menu.addAction(copy_tags_action)
+        self.context_menu.addAction(self.copy_tags_action)
         self.context_menu.addAction(self.paste_tags_action)
         self.context_menu.addAction(self.delete_tags_action)
         self.context_menu.addAction(self.delete_description_action)
@@ -1289,6 +1302,29 @@ class ImageListView(QListView):
         # one), so it needs an image but no selection: shown for every loaded
         # image, hidden only for an empty list.
         self.open_in_folder_action.setVisible(context_image is not None)
+
+    def get_shortcut_actions(self) -> dict[str, QAction]:
+        """The Images pane's keyboard-bound actions, by shortcut id — the ids
+        the central `ShortcutManager` and the Keyboard Shortcuts dialog use.
+        The manager owns the configured sequences; the defaults set at
+        construction are placeholders that its `apply()` overrides."""
+        return {
+            'select_all_images': self.select_all_images_action,
+            'invert_selection': self.invert_selection_action,
+            'copy_tags': self.copy_tags_action,
+            'paste_tags': self.paste_tags_action,
+            'delete_tags': self.delete_tags_action,
+            'delete_description': self.delete_description_action,
+            'copy_file_name': self.copy_file_names_action,
+            'copy_path': self.copy_paths_action,
+            'move_images': self.move_images_action,
+            'copy_images': self.copy_images_action,
+            'delete_images': self.delete_images_action,
+            'select_duplicates': self.select_duplicates_action,
+            'delete_duplicates': self.delete_duplicates_action,
+            'open_image': self.open_image_action,
+            'open_in_folder': self.open_in_folder_action,
+        }
 
 
 def make_duplicates_icon() -> QIcon:
