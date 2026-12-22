@@ -333,6 +333,42 @@ def test_hash_cache_prune(tmp_path):
     assert _db_rows(db_path, 'hash_cache') == []
 
 
+def test_hash_cache_flush_survives_an_unavailable_database(tmp_path):
+    # A database that cannot be opened (here: corrupted after the load)
+    # must not fail the load's completion flush: the failure is reported,
+    # the rows stay queued, and a later healthy flush drains them.
+    db_path = tmp_path / 'db.sqlite3'
+    storage = SqliteStorage(db_path, ', ')
+    image_path = make_image(tmp_path / 'a.png')
+    storage.load_image(image_path)
+    assert len(image_storage._hash_cache_pending) == 1
+
+    db_path.write_bytes(b'THIS IS NOT A SQLITE DATABASE FILE ' * 64)
+    storage.flush_hash_cache()
+    # The rows stay queued for a later flush (nothing was lost).
+    assert len(image_storage._hash_cache_pending) == 1
+
+    healthy_path = tmp_path / 'healthy.sqlite3'
+    SqliteStorage(healthy_path, ', ').flush_hash_cache()
+    assert image_storage._hash_cache_pending == []
+    assert len(_db_rows(healthy_path, 'hash_cache')) == 1
+
+
+def test_hash_cache_prune_survives_an_unavailable_database(tmp_path):
+    # The same for the refresh's prune step: stale rows are harmless, so a
+    # database that cannot be opened is reported, never raised — a refresh
+    # must not fail over derived cache data.
+    db_path = tmp_path / 'db.sqlite3'
+    storage = SqliteStorage(db_path, ', ')
+    image_path = make_image(tmp_path / 'a.png')
+    storage.load_image(image_path)
+    storage.flush_hash_cache()
+    assert len(_db_rows(db_path, 'hash_cache')) == 1
+
+    db_path.write_bytes(b'THIS IS NOT A SQLITE DATABASE FILE ' * 64)
+    storage.prune_hash_cache([image_path])
+
+
 # --- TextFileStorage --------------------------------------------------------------------
 
 def test_text_storage_loads_the_caption_and_resolves_the_hash(isolated_env,

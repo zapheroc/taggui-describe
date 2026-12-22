@@ -1191,8 +1191,14 @@ class MainWindow(QMainWindow):
             # Clear the current index.
             self.all_tags_editor.all_tags_list.setCurrentIndex(QModelIndex())
             # Select the previously selected image in the unfiltered image
-            # list.
+            # list. A stored index can be out of bounds (images deleted
+            # while the filter was on) — select the last image instead of
+            # clearing the current index, the same clamp
+            # `on_directory_loaded` applies.
             select_index = self.settings.value('image_index', type=int) or 0
+            row_count = self.proxy_image_list_model.rowCount()
+            if select_index >= row_count:
+                select_index = row_count - 1
             self.image_list.list_view.set_current_image_index(
                 self.proxy_image_list_model.index(select_index, 0))
         else:
@@ -1208,8 +1214,13 @@ class MainWindow(QMainWindow):
         if (self.proxy_image_list_model.filter is None
                 and not filter_duplicates):
             # All images are shown again: select the previously selected
-            # image in the unfiltered image list.
+            # image in the unfiltered image list (clamped to the last image
+            # when the stored index is out of bounds, as in
+            # `set_image_list_filter`).
             select_index = self.settings.value('image_index', type=int) or 0
+            row_count = self.proxy_image_list_model.rowCount()
+            if select_index >= row_count:
+                select_index = row_count - 1
             self.image_list.list_view.set_current_image_index(
                 self.proxy_image_list_model.index(select_index, 0))
         else:

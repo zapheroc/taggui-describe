@@ -458,15 +458,24 @@ def _flush_hash_cache(db_path: Path) -> None:
     still-live load worker thread. The buffer is module-global, so this
     drains rows from any in-flight load too — safe, because the rows are
     content-addressed and `INSERT OR REPLACE` is idempotent. A failed write
-    leaves the rows queued (see `_flush_hash_cache_buffer`) and is not
-    raised here: the load has already succeeded, and the rows are derived
-    data.
+    (or a database that cannot even be opened) leaves the rows queued (see
+    `_flush_hash_cache_buffer`) and is not raised here: the load has already
+    succeeded, and the rows are derived data.
     """
     with _hash_cache_pending_lock:
         pending = len(_hash_cache_pending) > 0
     if not pending:
         return
-    connection = _connect(db_path)
+    try:
+        connection = _connect(db_path)
+    except (OSError, sqlite3.Error) as exception:
+        # The database cannot be opened (corrupted file, unwritable
+        # location, a lock held longer than the busy timeout): report it and
+        # keep the rows queued for a later flush — the files are simply
+        # re-hashed if the rows are ever lost.
+        print(f'Failed to flush the hash cache: {exception}',
+              file=sys.stderr)
+        return
     try:
         _flush_hash_cache_buffer(connection)
     finally:
@@ -485,7 +494,17 @@ def _prune_hash_cache(db_path: Path, paths) -> None:
     paths = [str(path) for path in paths]
     if not paths:
         return
-    connection = _connect(db_path)
+    try:
+        connection = _connect(db_path)
+    except (OSError, sqlite3.Error) as exception:
+        # The database cannot be opened (corrupted file, unwritable
+        # location, a lock held longer than the busy timeout): the rows
+        # simply stay (stale rows are harmless), and the refresh must not
+        # fail over derived cache data.
+        print(f'Failed to prune the hash cache rows of '
+              f'{len(paths)} {pluralize("path", len(paths))} '
+              f'(first: {paths[0]}): {exception}', file=sys.stderr)
+        return
     try:
         with connection:
             # `executemany` with one parameter per path avoids the limit on

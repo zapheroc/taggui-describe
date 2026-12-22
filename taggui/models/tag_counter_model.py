@@ -74,9 +74,14 @@ class TagCounterModel(QAbstractListModel):
         if not new_tag or role != Qt.ItemDataRole.EditRole:
             return False
         # The commit can land while a captioning run has deferred the view
-        # reset: apply it first so the selected rows (and the edited one)
-        # still map to the tags the user was looking at.
-        self.flush_view_reset()
+        # reset (see `defer_view_reset`). Read the edited row's old tag and
+        # capture the selected tags BEFORE applying the reset — the pattern
+        # the All Tags list's handlers use (see `all_tags_editor.py`): the
+        # reset clears the view's selection, so reading it after the flush
+        # would see nothing, and the pre-reset indexes are invalidated by
+        # the reset anyway (a pre-reset index still passes `isValid()` but
+        # `data()` on it crashes). The flush still runs before the rename:
+        # every interaction with the pane applies the pending reset.
         old_tag = self.data(index, Qt.ItemDataRole.EditRole)
         if new_tag == old_tag:
             return False
@@ -84,10 +89,11 @@ class TagCounterModel(QAbstractListModel):
         old_tags = []
         old_tags_count = 0
         for selected_index in selected_indices:
-            old_tag, old_tag_count = selected_index.data(
+            selected_tag, selected_tag_count = selected_index.data(
                 Qt.ItemDataRole.UserRole)
-            old_tags.append(old_tag)
-            old_tags_count += old_tag_count
+            old_tags.append(selected_tag)
+            old_tags_count += selected_tag_count
+        self.flush_view_reset()
         question = (f'Rename {old_tags_count} '
                     f'{pluralize("instance", old_tags_count)} of ')
         if len(old_tags) < 10:

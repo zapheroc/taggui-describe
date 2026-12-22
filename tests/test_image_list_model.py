@@ -693,6 +693,27 @@ class TestBatchOperations:
         model.move_tags_to_front([])
         assert not model.undo_stack
 
+    def test_move_tags_to_front_repeated_entries_move_each_tag_once(
+            self, image_list_model, load_images, qtbot, db):
+        # The Batch Reorder dialog passes the raw comma-split list, so the
+        # same tag can appear twice ("cat, cat"): each entry moves the tag's
+        # copies once per occurrence, so a repeated entry would multiply them
+        # (corrupting the image's tags). Each tag is moved once; different
+        # entries keep their order.
+        def populate(directory):
+            _seed(directory, 'a.png', ['x', 'cat', 'y', 'cat'])
+            _seed(directory, 'b.png', ['dog'])
+
+        model = load_images(populate)
+        model.move_tags_to_front(['cat', 'zzz', 'cat', 'x'])
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['cat', 'cat', 'x', 'y']
+        # An image without any of the tags is untouched.
+        assert model.images[1].tags == ['dog']
+        # One operation, one undo entry (not one per input entry).
+        assert len(model.undo_stack) == 1
+        _assert_saved(model, db)
+
     def test_remove_duplicate_tags(self, image_list_model, load_images,
                                    qtbot):
         def populate(directory):
@@ -1223,6 +1244,30 @@ class TestRefresh:
         model.apply_refresh_result(RefreshResult(directory, [], set(), {}))
         # No structural change this time: the history survives.
         assert model.undo_stack
+
+    def test_apply_refresh_result_survives_an_unavailable_database(
+            self, image_list_model, load_images, isolated_env, tmp_path):
+        # A database that cannot be opened (here: corrupted after the load)
+        # must not break the refresh mid-apply: the removals, the rebuilt
+        # path -> row map and the rest of the apply all complete — only the
+        # (derived) cache writes are skipped. A stale `_path_to_row` (the bug
+        # this guards) made captioning results resolve removed images to
+        # surviving rows and write their tags onto the wrong image.
+        model = load_images(_standard_directory)
+        directory = tmp_path / 'images'
+        removed_path = directory / 'b.png'
+        (directory / 'b.png').unlink()
+        isolated_env.write_bytes(b'THIS IS NOT A SQLITE DATABASE FILE ' * 64)
+        result = RefreshResult(directory, [], {removed_path}, {})
+        structure_changed, _ = model.apply_refresh_result(result)
+        assert structure_changed
+        assert [image.path.name for image in model.images] == [
+            'a.png', 'c.png']
+        assert model.rowCount() == len(model.images)
+        assert model._path_to_row == {image.path: row
+                                      for row, image
+                                      in enumerate(model.images)}
+        assert removed_path not in model._path_to_row
 
     def test_apply_refresh_result_file_content_update(self, image_list_model,
                                                       load_images, tmp_path):

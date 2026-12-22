@@ -482,6 +482,44 @@ def test_typing_in_tag_list_redirects_to_box(load_window_images, qtbot):
     assert tag_list.hasFocus()
 
 
+# --- The Add Tag box's Ctrl+Enter completer path ----------------------------------
+
+def test_ctrl_enter_adds_the_first_popup_tag(load_window_images, qtbot):
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    box = window.image_tags_editor.tag_input_box
+    box.completer.model().update_suggestions([('cat', 1), ('dog', 2)])
+    box.completer.setCompletionPrefix('')
+    box.completer.complete()
+    assert box.completer.popup().isVisible()
+    qtbot.keyClick(box, Qt.Key.Key_Return,
+                   Qt.KeyboardModifier.ControlModifier)
+    # The first tag the popup shows, not the box's text.
+    assert window.image_list_model.images[0].tags == ['cat']
+    assert box.text() == ''
+
+
+def test_ctrl_enter_with_an_emptied_popup_falls_back_to_the_box(
+        load_window_images, qtbot):
+    # Regression (W-A B5): the suggestion model emptied while the popup
+    # is briefly visible (a tag-update race during captioning) left the
+    # popup visible with no rows; the old code read row 0 of the popup's
+    # model with the *source* model's index — `None` — and crashed on
+    # `None.strip()`. It now falls back to the input box's text.
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    box = window.image_tags_editor.tag_input_box
+    suggestions = box.completer.model()
+    suggestions.update_suggestions([('cat', 1)])
+    box.completer.setCompletionPrefix('')
+    box.completer.complete()
+    assert box.completer.popup().isVisible()
+    suggestions.update_suggestions([])
+    box.setText('dog')
+    qtbot.keyClick(box, Qt.Key.Key_Return,
+                   Qt.KeyboardModifier.ControlModifier)
+    assert window.image_list_model.images[0].tags == ['dog']
+    assert box.text() == ''
+
+
 # --- Grouped tag list keyboard paths -----------------------------------------------
 
 def _load_two_tagged_images(load_window_images):

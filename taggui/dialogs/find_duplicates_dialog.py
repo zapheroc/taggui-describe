@@ -247,9 +247,13 @@ class _DuplicateCard(QFrame):
         self._preview_zone = widget
 
     def mousePressEvent(self, event):
+        # The zone check compares in the CARD's coordinates (Qt maps an
+        # ignored child press to the parent's), so the zone's rect must be
+        # its `geometry()` (its position in the card) — its `rect()` is
+        # local and starts at (0,0) wherever the zone sits.
         if (event.button() == Qt.MouseButton.LeftButton
                 and (self._preview_zone is None
-                     or not self._preview_zone.rect().contains(
+                     or not self._preview_zone.geometry().contains(
                          event.position().toPoint()))):
             shift = bool(
                 event.modifiers()
@@ -2423,23 +2427,50 @@ class FindDuplicatesDialog(QDialog):
                 kept.add(image.path)
         return kept
 
-    def _forget_kept_picks(self, content_hashes) -> None:
-        """Forget the remembered picks of the given images (their files
-        were deleted or moved away by a destructive action), so a stale
+    def _forget_kept_picks(self, removed_paths) -> None:
+        """Forget the remembered picks of the images whose files a
+        destructive action removed (deleted or moved away), so a stale
         decision does not resurface if a byte-identical file is loaded
         later. Updates the in-memory `_kept_picks` and the database.
+
+        Only the files that were actually removed are forgotten (a
+        partially failed action leaves the rest alone), and a content
+        keeps its decision while a copy of that content survives and is
+        kept: picks are stored per content hash and a group can hold
+        several byte-identical copies sharing one decision (see
+        `_persist_group_kept`), so removing one copy does not make the
+        content's decision stale.
 
         Near Duplicates mode only: in Duplicates mode no picks are stored,
         and deleting one exact copy does not invalidate a pick about the
         other surviving copies of the same content."""
         if self.mode != MODE_NEAR_DUPPLICATES:
             return
-        content_hashes = [hash for hash in content_hashes if hash is not None]
-        if not content_hashes:
+        removed_paths = set(removed_paths)
+        if not removed_paths:
             return
-        remove_similarity_kept(self.db_path, content_hashes)
-        for hash in content_hashes:
-            self._kept_picks.pop(hash, None)
+        lookup = self._image_lookup()
+        removed_hashes = set()
+        for path in removed_paths:
+            entry = lookup.get(path)
+            if entry is not None and entry[1].content_hash is not None:
+                removed_hashes.add(entry[1].content_hash)
+        if not removed_hashes:
+            return
+        surviving_kept_hashes = {
+            image.content_hash
+            for path, (_row, image) in lookup.items()
+            if image.content_hash is not None
+            and path not in removed_paths
+            and path in self._kept_images
+        }
+        hashes = [content_hash for content_hash in removed_hashes
+                  if content_hash not in surviving_kept_hashes]
+        if not hashes:
+            return
+        remove_similarity_kept(self.db_path, hashes)
+        for content_hash in hashes:
+            self._kept_picks.pop(content_hash, None)
 
     def _restore_keeper_selections(self):
         """Re-apply the kept images (see `_record_group_kept`) to the
@@ -3325,9 +3356,9 @@ class FindDuplicatesDialog(QDialog):
         if not deleted:
             self.status_label.setText('Nothing was deleted.')
             return
-        # The deleted images' remembered picks are stale: forget them so a
+        # The deleted files' remembered picks are stale: forget them so a
         # byte-identical file loaded later starts from its default state.
-        self._forget_kept_picks(member.content_hash for member in targets)
+        self._forget_kept_picks(deleted)
         # Until the directory reload (started by the finish method) drops
         # these paths from the model, a regroup must not resurrect them
         # (see `_pending_removed_paths`).
@@ -3392,9 +3423,9 @@ class FindDuplicatesDialog(QDialog):
         if not moved:
             self.status_label.setText('Nothing was moved.')
             return
-        # The moved images' remembered picks are stale: forget them so a
+        # The moved files' remembered picks are stale: forget them so a
         # byte-identical file loaded later starts from its default state.
-        self._forget_kept_picks(member.content_hash for member in targets)
+        self._forget_kept_picks(moved)
         # Until the directory reload (started by the finish method) drops
         # these paths from the model, a regroup must not resurrect them
         # (see `_pending_removed_paths`).

@@ -29,14 +29,3 @@ onnxruntime==1.32.0; platform_system == "Darwin"
 torch==2.14.1
 # Needed by the PixAI Tagger's custom code (`tagger_pipeline.py`).
 torchvision==0.29.2
-
-# TODO: Confirm flash-attention is actually needed
-# FlashAttention (Florence-2, Phi-3-Vision)
-# The publisher's releases are split by platform: v0.9.47 ships the Linux
-# wheels and v0.9.52 the Windows wheels (same flash_attn 2.8.3, cu130,
-# torch 2.13.0 builds).
-# https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn-2.8.3%2Bcu130torch2.13-cp312-cp312-linux_x86_64.whl; platform_system == "Linux"
-# https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.52/flash_attn-2.8.3%2Bcu130torch2.13-cp312-cp312-win_amd64.whl; platform_system == "Windows" and python_version == "3.12"
-# https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.52/flash_attn-2.8.3%2Bcu130torch2.13-cp311-cp311-win_amd64.whl; platform_system == "Windows" and python_version == "3.11"
-
-

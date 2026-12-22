@@ -2379,9 +2379,187 @@ class TestNearKeptPicks:
         _keep_widget(group_cards, model.images[0].path).setChecked(True)
         assert load_similarity_kept(dialog.db_path) != {}
 
-        dialog._forget_kept_picks([model.images[0].content_hash])
+        # The argument is the path of a file a destructive action removed
+        # (the image is still loaded — the reload has not landed yet).
+        dialog._forget_kept_picks([model.images[0].path])
         assert load_similarity_kept(dialog.db_path) == {}
         assert dialog._kept_picks == {}
+
+    def test_a_delete_keeps_a_surviving_copy_s_decision(self, make_dialog,
+                                                        load_images,
+                                                        trash_stub,
+                                                        stubbed_dialogs):
+        # b2 is a byte-identical copy of b (one content hash, one shared
+        # decision); a is the representative (its own hash). The user keeps
+        # only b2 and deletes the group's non-kept members [a, b]: a's
+        # decision is stale (its file is gone) and is forgotten, but the
+        # shared content decision must survive — b2 survives and is kept.
+        def populate(directory):
+            make_image(directory / 'a.png', size=(128, 96))
+            make_image(directory / 'b.png', size=(64, 48))
+            make_duplicate(directory / 'b.png', directory / 'b2.png')
+
+        model = load_images(populate)
+        a, b, b2 = model.images
+        assert b.content_hash == b2.content_hash
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10,
+                         hashes=[a.content_hash, b.content_hash],
+                         links={(0, 1): 2})
+        dialog._apply_grouping()
+        assert len(dialog._groups) == 1
+        group = dialog._groups[0]
+        group_cards = dialog._group_cards[0]
+        members = _group_members(group)
+        assert {_member_image(member).path for member in members} == \
+            {image.path for image in model.images}
+        # The representative is a (the largest area); kept by default.
+        assert group.seed_hash == a.content_hash
+        assert dialog._kept_images == {a.path}
+
+        # The user keeps only b2: a's explicit "no" and the shared
+        # content's "yes" are both stored.
+        _keep_widget(group_cards, a.path).setChecked(False)
+        _keep_widget(group_cards, b2.path).setChecked(True)
+        assert dialog._kept_images == {b2.path}
+        assert load_similarity_kept(dialog.db_path) == {
+            a.content_hash: 0, b.content_hash: 1}
+
+        group_cards._on_group_delete()
+
+        # a and b are in the trash; b2 survives.
+        assert not a.path.exists()
+        assert not b.path.exists()
+        assert b2.path.exists()
+        # The deleted files' decisions are forgotten — but the content
+        # decision of the surviving kept copy (b2) must survive.
+        rows = load_similarity_kept(dialog.db_path)
+        assert a.content_hash not in rows
+        assert rows.get(b.content_hash) == 1
+        assert dialog._kept_picks == {b.content_hash: 1}
+
+    def test_a_partially_failed_action_forgets_only_the_removed_files(
+            self, make_dialog, load_images, monkeypatch):
+        # The move succeeds for a only — b's move fails, so b never moved
+        # and its stored decision must survive (the action forgets the
+        # files it actually removed, not every target).
+        model = load_images(lambda directory: _populate_distinct(
+            directory, [('a.png', (64, 48)), ('b.png', (200, 100))]))
+        dialog = make_dialog(model, mode=MODE_NEAR_DUPPLICATES)
+        dialog.show()
+        _synth_near_scan(dialog, 10, links={(0, 1): 2})
+        dialog._apply_grouping()
+        a, b = model.images
+        group_cards = dialog._group_cards[0]
+        # b is the representative (the largest) and kept by default;
+        # un-keeping it stores its explicit "no" (an unkept non-representative
+        # has no stored decision — that is the default).
+        _keep_widget(group_cards, b.path).setChecked(False)
+        assert dialog._kept_images == set()
+        assert load_similarity_kept(dialog.db_path) == {b.content_hash: 0}
+
+        destination = a.path.parent.parent / 'moved-partial'
+        destination.mkdir(parents=True, exist_ok=True)
+
+        class _FakeFileDialog:
+            @staticmethod
+            def getExistingDirectory(parent, title, directory):
+                return str(destination)
+
+        monkeypatch.setattr(fdd, 'QFileDialog', _FakeFileDialog)
+        # The move "succeeds" for a only: b's move fails, so only a was
+        # actually removed.
+        monkeypatch.setattr(
+            fdd, 'move_images_to_folder',
+            lambda parent, paths, dest, all_paths: [
+                (path, dest / path.name) for path in paths
+                if path == a.path])
+        group_cards._on_group_move()
+
+        rows = load_similarity_kept(dialog.db_path)
+        assert rows == {b.content_hash: 0}
+        assert dialog._kept_picks == {b.content_hash: 0}
+
+
+class TestCardClickZones:
+    """`_DuplicateCard`'s click zones: the card body toggles the kept
+    state, the thumbnail (the registered preview zone) opens the preview
+    instead. The zone check must compare in the CARD's coordinates — Qt
+    maps an ignored child press to the parent's coordinates, and the
+    thumbnail sits at (6,6) inside the card's 6 px margins — so it uses
+    the zone's `geometry()` (its rect in the card), not its `rect()`
+    (local, starting at (0,0) wherever the zone sits)."""
+
+    def _card_and_thumbnail(self, group_cards, path):
+        return next(
+            (card, thumbnail)
+            for (card, member), thumbnail
+            in zip(group_cards.cards, group_cards.card_thumbnail_labels)
+            if _member_image(member).path == path)
+
+    def test_thumbnail_clicks_open_the_preview_and_never_toggle(
+            self, make_dialog, load_images, monkeypatch):
+        # Every click on the thumbnail opens the preview and leaves the
+        # kept state alone — including the right/bottom 6 px strips the
+        # local-rect comparison used to miss (the keep-toggle fired in
+        # addition to the preview there; in Duplicates mode that silently
+        # re-picks the keeper).
+        dialog, model, _group, group_cards = _near_pair_dialog(
+            make_dialog, load_images)
+        calls = _fake_preview_dialog(monkeypatch)
+        a = model.images[0]  # the non-representative: keep starts unchecked
+        _card, thumbnail = self._card_and_thumbnail(group_cards, a.path)
+        keep = _keep_widget(group_cards, a.path)
+        # The pin the coordinate reasoning rests on: the thumbnail sits
+        # at (6,6) in the card's coordinates (the 6 px layout margins).
+        QApplication.processEvents()
+        assert thumbnail.geometry().topLeft() == QPoint(6, 6)
+        size = thumbnail.width()
+
+        positions = (
+            QPoint(size // 2, size // 2),   # the interior
+            QPoint(size - 1, size - 1),     # the bottom-right corner
+            QPoint(size - 1, 5),            # the right strip
+            QPoint(5, size - 1),            # the bottom strip
+        )
+        for click_index, label_pos in enumerate(positions):
+            QTest.mouseClick(thumbnail, Qt.MouseButton.LeftButton,
+                             pos=label_pos)
+            QApplication.processEvents()
+            # Each click opened the preview (the label's own signal) ...
+            assert len(calls) == click_index + 1
+            # ... and never toggled the kept state.
+            assert not keep.isChecked()
+
+    def test_card_margin_clicks_toggle_the_kept_state(
+            self, make_dialog, load_images, monkeypatch):
+        # The card's margin strips are card body: a click there toggles
+        # the kept state and opens no preview. The local-rect comparison
+        # used to swallow the top/left strips (it covers (0,0) to
+        # (size,size), which includes the margins inside the thumbnail's
+        # footprint) — the dead zone.
+        dialog, model, _group, group_cards = _near_pair_dialog(
+            make_dialog, load_images)
+        calls = _fake_preview_dialog(monkeypatch)
+        a = model.images[0]
+        card, thumbnail = self._card_and_thumbnail(group_cards, a.path)
+        keep = _keep_widget(group_cards, a.path)
+        assert not keep.isChecked()
+        size = thumbnail.width()
+
+        positions = (
+            QPoint(2, 2),             # the top-left corner
+            QPoint(size // 2, 2),     # the top margin, right of the zone
+            QPoint(2, size // 2),     # the left margin
+        )
+        for click_index, card_pos in enumerate(positions):
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton, pos=card_pos)
+            QApplication.processEvents()
+            # No preview from a card-body click ...
+            assert len(calls) == 0
+            # ... and the kept state toggles with every click.
+            assert keep.isChecked() == (click_index % 2 == 0)
 
 
 # --- Regrouping over a model that changed behind the dialog -------------------

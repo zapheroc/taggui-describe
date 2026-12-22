@@ -485,7 +485,16 @@ appended to `_MIGRATIONS`, each step in its own transaction, all DDL
   deleted, and the dialog's destructive actions (delete/move) remove the
   rows of the images they act on. The dialog holds an in-memory mirror
   (`_kept_picks`, loaded in `__init__`) and batches each group's new picks
-  into one `update_similarity_kept` connection. No foreign key to `images`,
+  into one `update_similarity_kept` connection. Keep picks are **content
+  level by design** (a deliberate decision, not an oversight): a pick on a
+  **non-representative copy** of the representative's content collapses to
+  "default" on persist (`is_default = content_hash == representative_hash`
+  — a per-copy pick is indistinguishable from the default under content-hash
+  keying), so a reopen seeds the representative copy kept and the copies
+  unkept. The dataset outcome is identical either way (the content is kept),
+  and "copies share one decision" matches the database's content-keyed record
+  model — do not "fix" the persist/seed asymmetry into per-copy storage.
+  No foreign key to `images`,
   like the `phash` cache and ignored groups: in text-file storage mode no
   `images` record exists for the content, and orphan rows are bounded by
   the destructive actions. "Clear group data" wipes the whole table at
@@ -1385,12 +1394,21 @@ describes the *older* in-thread design.
    image is skipped instead of writing through a stale index) and routes to
    `update_image_description` (a truthy description — the typed signal
    delivers `None` as `''`) or `update_image_tags`, then reloads the tag
-   editor.
+   editor. The merge itself is computed against the image **re-resolved by
+   path at caption arrival**, not the reference captured at iteration time:
+   a directory reload during the image's own generation replaces its
+   `Image` object (the captured one detaches), and merging from the stale
+   object would land pre-reload values on the reloaded image; the re-resolve
+   also skips a gone image with a console note. The live read includes edits
+   made during the generation — every edit path rebinds attributes on the
+   same object, so user edits during a run are never silently dropped (do
+   not "optimize" the merge to use the iteration-time payload snapshot —
+   that is prompt context only).
 
 **Worker protocol** (queues of tuples, in `model_worker.py` /
 `model_subprocess_manager.py`):
 - Requests: `('caption', payload)`, `('update-settings', caption_settings, tag_separator)`, `('shutdown',)`.
-- Responses: `('log', text)`, `('loaded',)`, `('load_error', msg)`, `('caption', caption, console_output)`, `('caption_error', msg)`, `('fatal', traceback)`, `('exiting',)`.
+- Responses: `('log', text)`, `('loaded',)`, `('load_error', msg)`, `('settings_updated',)` (ack of an `update-settings` request — the manager's reuse path waits for it, so a settings failure fails the run immediately, via the outer handler's `fatal`, instead of surfacing later as the generic "process died" message on the first caption), `('caption', caption, console_output)`, `('caption_error', msg)`, `('fatal', traceback)`, `('exiting',)`.
 - The worker redirects its `sys.stdout`/`stderr` into the response queue as
   `('log', ...)` messages, so model-load logs and prints land in the
   Auto-Captioner console. The *main* thread's `CaptioningThread` also acts as a
