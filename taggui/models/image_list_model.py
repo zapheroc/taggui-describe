@@ -1260,6 +1260,16 @@ class ImageListModel(QAbstractListModel):
         # (unconditionally when the reorder reset the model and cleared the
         # view's selection).
         reordered = self.sort_images()
+        if self._token_sort_generation != generation:
+            # `sort_images` deferred again: a caption changed while this
+            # task was running, so its cached count is stale and a newer
+            # token-count task started (the generation bump). This
+            # completion is not the terminal one — the next completion
+            # applies the sort and emits. Emitting now would let the image
+            # list consume its pending selection restore here, and the
+            # next completion's reorder would then reset the model and
+            # clear the view's selection with nothing to restore it from.
+            return
         self.token_sort_ready.emit(reordered)
 
     def _build_sort_key(self, sort_by: ImageListSortBy):

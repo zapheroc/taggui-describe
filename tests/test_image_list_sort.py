@@ -11,6 +11,7 @@ deferred `Token count` sort (the background `TokenCountTask` and the
 the default sort's deliberate no-re-sort).
 """
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -1147,6 +1148,99 @@ class TestImageListWidget:
         assert selected == {'b.png', 'c.png'}
         # The capture was consumed by the restore.
         assert image_list._pending_sort_restore is None
+
+    def test_chained_token_sort_keeps_the_selection(self, main_window,
+                                                    load_window_images,
+                                                    tmp_path,
+                                                    clip_tokenizer):
+        # A caption changing while the token-count task computes makes
+        # `sort_images` start a second task at the first completion (the
+        # changed caption's cached count is stale). That first completion
+        # is not the terminal one and must not emit `token_sort_ready`:
+        # emitting would let the image list consume its pending selection
+        # restore there, and the second task's reorder would then reset
+        # the model and clear the view's selection with nothing to restore
+        # it from. (A caption landing mid-sort is guaranteed during a
+        # captioning run.)
+        def populate(directory):
+            _seed(directory, 'a.png', ['t1'])
+            _seed(directory, 'b.png', ['t2', 't3', 't4'])
+            _seed(directory, 'c.png')
+
+        load_window_images(populate)
+        model = main_window.image_list_model
+        view = main_window.image_list.list_view
+        proxy = main_window.proxy_image_list_model
+        image_list = main_window.image_list
+        # Current: b; selection: b + c.
+        view.selectionModel().setCurrentIndex(
+            proxy.index(1, 0),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        view.selectionModel().select(
+            proxy.index(2, 0), QItemSelectionModel.SelectionFlag.Select)
+
+        # A tokenizer whose first call blocks until the test lets it
+        # through, so the caption change below lands while the first task
+        # is still running (the task computes the counts serially, one
+        # tokenizer call per stale caption, in model order).
+        gate = threading.Event()
+        entered = threading.Event()
+
+        class GatedTokenizer:
+            def __init__(self, inner):
+                self.inner = inner
+                self.calls = 0
+
+            def __call__(self, caption):
+                self.calls += 1
+                if self.calls == 1:
+                    entered.set()
+                    gate.wait()
+                return self.inner(caption)
+
+        model.set_tokenizer(GatedTokenizer(clip_tokenizer))
+        # Token count: the counts are not cached yet, so the sort defers
+        # to the background task, which blocks on its first caption...
+        image_list.sort_by_combo_box.setCurrentIndex(
+            image_list.sort_by_combo_box.findData(
+                ImageListSortBy.TOKEN_COUNT.value))
+        try:
+            assert entered.wait(30), 'the token-count task did not start'
+            # ...so change a caption now: its cached count will be stale
+            # when the task's counts land, and `sort_images` starts a
+            # second task for it. The mutation is in-memory only — the
+            # sort machinery reads the tags, nothing else.
+            model.images[0].tags = ['x', 'y', 'z', 'w']
+        finally:
+            gate.set()
+        # Wait for the second task's completion: the rows are sorted by
+        # token count and the pending restore was consumed by the terminal
+        # completion's emission.
+        def settled():
+            # The cache holds every image only once the completions have
+            # been processed (the counts are cached by the completion, on
+            # the GUI thread); the restore capture is consumed by the
+            # terminal completion's emission.
+            if len(model._token_counts) < len(model.images):
+                return False
+            expected = sorted(model.images,
+                              key=lambda image: (
+                                  model._token_counts[image.path][1],
+                                  image.path))
+            return ([image.path for image in model.images]
+                    == [image.path for image in expected]
+                    and image_list._pending_sort_restore is None)
+
+        _process_until(settled, timeout=60)
+        # The reorder ran and the selection came back, by path (the
+        # selection first: without the restore the reset left nothing
+        # selected and no current index).
+        selected = {view.model().index(index.row(), 0).data(
+                        Qt.ItemDataRole.UserRole).path.name
+                    for index in view.selectedIndexes()}
+        assert selected == {'b.png', 'c.png'}
+        current = view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        assert current.path.name == 'b.png'
 
     def test_load_with_token_sort_restores_selection(self, main_window,
                                                      load_window_images,
